@@ -1,0 +1,9 @@
+{
+  "uuid": "anykeys@anykeys.local",
+  "name": "AnyKeys",
+  "description": "Проверка глобального лидера F8 для AnyKeys.",
+  "shell-version": ["49"],
+  "version": 1,
+  "version-name": "0.0.1",
+  "session-modes": ["user"]
+}
