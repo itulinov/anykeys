@@ -270,8 +270,6 @@ def apps():
            sys.executable, "-I", "-c", program, str(received))
     wait(lambda: obs().get("title") == "AnyKeys terminal" and received.exists())
     app = obs()["app"]
-    cfg["paste_overrides"][app] = "Ctrl+Shift+V"
-    assert not apply(cfg)["error"]
     chain(66,17,50)
     wait(lambda: received.read_bytes() == b"\x1b[200~" + SNIPPET.encode() + b"\x1b[201~")
     print("Terminal",app,"received bracketed paste without Enter",flush=True)

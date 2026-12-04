@@ -4,6 +4,12 @@ import Shell from 'gi://Shell';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
+const terminalIds = new Set([
+    'kitty', 'net.kovidgoyal.kitty', 'org.gnome.ptyxis', 'ptyxis',
+    'org.gnome.terminal', 'gnome-terminal', 'gnome-terminal-server',
+    'org.kde.konsole', 'konsole',
+]);
+
 export class Paste {
     constructor() {
         this._keyboard = Clutter.get_default_backend().get_default_seat()
@@ -19,10 +25,14 @@ export class Paste {
                 !Main.sessionMode.isLocked && Main.actionMode === Shell.ActionMode.NORMAL;
             if (!focused())
                 return GLib.SOURCE_REMOVE;
-            const desktopId = Shell.WindowTracker.get_default().get_window_app(window)?.get_id();
+            const app = Shell.WindowTracker.get_default().get_window_app(window);
+            const desktopId = app?.get_id();
             const ids = [window.get_gtk_application_id(), window.get_wm_class(), desktopId?.replace(/\.desktop$/, '')];
             const id = ids.find(candidate => candidate && Object.hasOwn(overrides, candidate));
-            const shift = overrides[id] === 'Ctrl+Shift+V';
+            const shift = id !== undefined
+                ? overrides[id] === 'Ctrl+Shift+V'
+                : ids.some(candidate => terminalIds.has(candidate?.toLowerCase())) ||
+                  app?.get_app_info()?.get_categories()?.split(';').includes('TerminalEmulator');
             St.Clipboard.get_default().set_text(St.ClipboardType.CLIPBOARD, text);
             if (focused()) {
                 // Linux evdev codes expected by ClutterVirtualInputDevice.
