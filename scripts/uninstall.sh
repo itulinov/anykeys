@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
 uuid=anykeys@anykeys.local
-dest=${XDG_DATA_HOME:-"$HOME/.local/share"}/gnome-shell/extensions/$uuid
+data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+dest=$data/gnome-shell/extensions/$uuid
 gnome-extensions disable "$uuid" 2>/dev/null || :
-rm -f -- "$dest/metadata.json" "$dest/extension.js"
+for file in metadata.json default.json extension.js capture.js config.js sequences.js paste.js; do
+    rm -f -- "$dest/$file"
+done
 if [ -d "$dest" ]; then rmdir "$dest"; fi
+rm -f -- "$HOME/.local/bin/anykeys" "$data/applications/anykeys.desktop"

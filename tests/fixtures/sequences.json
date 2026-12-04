@@ -1,0 +1,10 @@
+[
+  {"rules":[["KEY_W","KEY_M"],["KEY_W","KEY_P"]],"ok":true},
+  {"rules":[["KEY_0"],["KEY_Z"]],"ok":true},
+  {"rules":[["KEY_W"],["KEY_W"]],"ok":false},
+  {"rules":[["KEY_W"],["KEY_W","KEY_M"]],"ok":false},
+  {"rules":[["KEY_W","KEY_M"],["KEY_W"]],"ok":false},
+  {"rules":[["KEY_KP1"]],"ok":false},
+  {"rules":[[]],"ok":false},
+  {"rules":[["KEY_A","KEY_A","KEY_A","KEY_A","KEY_A","KEY_A","KEY_A","KEY_A","KEY_A"]],"ok":false}
+]

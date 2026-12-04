@@ -1,9 +1,9 @@
 {
   "uuid": "anykeys@anykeys.local",
   "name": "AnyKeys",
-  "description": "Проверка глобального лидера F8 для AnyKeys.",
+  "description": "Вставка текстовых фрагментов по настраиваемым цепочкам клавиш.",
   "shell-version": ["49"],
-  "version": 1,
-  "version-name": "0.0.1",
+  "version": 3,
+  "version-name": "1.0.0~rc1",
   "session-modes": ["user"]
 }

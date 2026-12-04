@@ -1,0 +1,5 @@
+[workspace]
+members = ["crates/anykeys-core", "crates/anykeys-app"]
+resolver = "2"
+[profile.release]
+strip = true

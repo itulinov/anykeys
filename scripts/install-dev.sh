@@ -3,5 +3,5 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 dest=${XDG_DATA_HOME:-"$HOME/.local/share"}/gnome-shell/extensions/anykeys@anykeys.local
 install -d "$dest"
-install -m 644 "$root/extension/metadata.json" "$root/extension/extension.js" "$dest/"
+install -m 644 "$root"/extension/*.json "$root"/extension/*.js "$dest/"
 printf 'Установлено в %s\n' "$dest"

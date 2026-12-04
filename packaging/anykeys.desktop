@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AnyKeys
+Comment=Edit text snippets and keyboard sequences
+Comment[ru]=Настроить текстовые фрагменты и последовательности клавиш
+Exec=anykeys
+Terminal=false
+Categories=Utility;Settings;
+StartupWMClass=anykeys

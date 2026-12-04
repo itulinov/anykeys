@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "revision": "42e0f6c1-fe42-4fec-b8f1-956dcfc6b237",
+  "enabled": true,
+  "leader": "F8",
+  "timeout_ms": 2000,
+  "paste_overrides": {"org.gnome.Ptyxis": "Ctrl+Shift+V"},
+  "rules": [
+    {"id":"example","name":"Пример","sequence":["KEY_W","KEY_M"],"text":"Привет из AnyKeys!","enabled":true}
+  ]
+}
