@@ -1,0 +1,6 @@
+[Unit]
+Description=Migrate AnyKeys user installation to the Debian package
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/anykeys/migrate-user

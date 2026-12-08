@@ -79,10 +79,52 @@ def chain(*codes):
 def editor():
     process = launch(sys.executable, "tests/wayland/editor.py", str(TEXT))
     wait(lambda: obs().get("title") == f"AnyKeys GTK Editor {process.pid}")
+    return process
+
+
+def panel_icon():
+    initial_editor = editor()
+    wait(lambda: obs().get("icon") == "any.png" and obs().get("indicator"))
+    tap(66)  # F8 starts sequence capture.
+    wait(lambda: obs().get("label") == "Введите цепочку" and not obs()["icon"])
+    tap(1)  # Escape cancels capture.
+    wait(lambda: obs().get("icon") == "any.png")
+    chain(66, 17, 50)
+    wait(lambda: TEXT.read_text() == "Привет из AnyKeys!" and obs().get("icon") == "any.png")
+
+    left, top, width, height = obs()["indicator"]
+    x, y = int(left + width / 2), int(top + height / 2)
+
+    def click_panel(times):
+        px, py = obs()["pointer"]
+        session.NotifyPointerMotionRelative(x - px, y - py)
+        wait(lambda: obs()["pointer"] == [x, y])
+        for _ in range(times):
+            session.NotifyPointerButton(272, True)
+            session.NotifyPointerButton(272, False)
+            time.sleep(.06)
+
+    click_panel(1)
+    time.sleep(.6)
+    assert obs()["editors"] == 0
+    click_panel(2)
+    launched = wait(lambda: obs() if obs().get("title") == "AnyKeys" else None)["window"]
+    other_editor = editor()
+    click_panel(2)
+    wait(lambda: obs().get("window") == launched)
+    assert obs()["editors"] == 1
+    key(56, True)  # Alt+F4 closes the settings window.
+    tap(62)
+    key(56, False)
+    wait(lambda: obs()["editors"] == 0)
+    for process in (initial_editor, other_editor):
+        process.terminate()
+        process.wait(timeout=5)
+    print("Panel PNG, capture feedback, double-click launch and window activation", flush=True)
 
 
 def run():
-    editor()
+    initial_editor = editor()
     cfg = json.loads((DIR / "config.json").read_text())
     rule = cfg["rules"][0]
     rule["text"] = SNIPPET
@@ -224,7 +266,7 @@ def run():
     wait(lambda: status()["online"])
     ordinary_input()
     chain(66,17)
-    children[0].terminate()
+    initial_editor.terminate()
     wait(lambda: obs()["mode"] == 1)
     editor()
     chain(66,17)
@@ -368,6 +410,7 @@ if __name__ == "__main__":
             wait(lambda: TEXT.read_text() == "m")
             print("Fresh Shell recovered the saved GUI rule from last-good", flush=True)
         else:
+            panel_icon()
             if os.environ.get("ANYKEYS_TEST_APPS_ONLY") != "1":
                 run()
             apps()

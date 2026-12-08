@@ -185,7 +185,7 @@ export class Capture {
             this._grab = null;
             Main.popModal(grab);
         }
-        this._showStatus(message);
+        this._showStatus(message, message !== '');
     }
 
     destroy() {

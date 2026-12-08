@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 dist="$root/dist"
 package=gnome-shell-extension-anykeys
-revision=1
+revision=3
 
 metadata=$(python3 - "$root/extension/metadata.json" <<'PY'
 import json
@@ -42,7 +42,18 @@ umask 022
 stage="$work/package"
 extensions="$stage/usr/share/gnome-shell/extensions/$uuid"
 install -d -m 0755 "$stage/DEBIAN" "$extensions"
-install -m 0644 "$root"/extension/*.json "$root"/extension/*.js "$extensions/"
+install -m 0644 extension/metadata.json "$extensions/"
+install -m 0644 packaging/loader.js "$extensions/extension.js"
+payload="$stage/usr/share/anykeys/payload"
+install -d "$payload"
+install -m 0644 extension/*.js extension/default.json icon/any.png "$payload/"
+install -D -m 0755 packaging/migrate-user "$stage/usr/libexec/anykeys/migrate-user"
+units="$stage/usr/lib/systemd/user"
+install -D -m 0644 packaging/anykeys-migrate.service "$units/anykeys-migrate.service"
+install -d "$units/org.gnome.Shell@wayland.service.d"
+printf '[Unit]\nWants=anykeys-migrate.service\nAfter=anykeys-migrate.service\n' > "$units/org.gnome.Shell@wayland.service.d/anykeys.conf"
+sed "s/@VERSION@/$version/g" packaging/postinst > "$stage/DEBIAN/postinst"
+chmod 0755 "$stage/DEBIAN/postinst"
 install -D -m 0755 "$root/target/release/anykeys" "$stage/usr/bin/anykeys"
 install -D -m 0644 "$root/packaging/anykeys.desktop" "$stage/usr/share/applications/anykeys.desktop"
 # Resolve the versioned ELF dependencies for this native build.
@@ -56,7 +67,7 @@ Architecture: $arch
 Maintainer: itulinov <itulinov@users.noreply.github.com>
 Section: gnome
 Priority: optional
-Depends: gnome-shell (>= $shell_major), gnome-shell (<< $((shell_major + 1))), ${deps#shlibs:Depends=}, libwayland-client0, libegl1, libxkbcommon0
+Depends: gnome-shell (>= $shell_major), gnome-shell (<< $((shell_major + 1))), ${deps#shlibs:Depends=}, libwayland-client0, libegl1, libxkbcommon0, python3, libnotify-bin
 Description: Configurable text snippets for GNOME Shell
  AnyKeys pastes text using physical key sequences and includes a settings editor.
 EOF

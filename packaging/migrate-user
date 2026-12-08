@@ -1,0 +1,32 @@
+#!/usr/bin/python3
+import os
+from pathlib import Path
+import tempfile
+import subprocess
+
+home = Path.home()
+data = Path(os.environ.get("XDG_DATA_HOME", home / ".local/share"))
+backup = data / "anykeys" / "pre-deb"
+backup.mkdir(mode=0o700, parents=True, exist_ok=True)
+done = backup / "migrated"
+if done.exists():
+    raise SystemExit(0)
+
+extension = data / "gnome-shell/extensions/anykeys@anykeys.local"
+launcher = data / "applications/anykeys.desktop"
+paths = [extension]
+if launcher.is_file():
+    binary = str(home / ".local/bin/anykeys")
+    for old, new in [('\\', '\\\\'), ('"', '\\"'), ('%', '%%'), ('$', '\\$'), (chr(96), '\\' + chr(96))]:
+        binary = binary.replace(old, new)
+    template = Path("/usr/share/applications/anykeys.desktop").read_text()
+    if launcher.read_text() == template.replace("Exec=anykeys", f'Exec="{binary}"'):
+        paths.append(launcher)
+for path in paths:
+    if path.exists() or path.is_symlink():
+        target = Path(tempfile.mkdtemp(dir=backup)) / path.name
+        path.rename(target)
+done.touch()
+if subprocess.run(["systemctl", "--user", "is-active", "--quiet",
+                   "org.gnome.Shell@wayland.service"]).returncode == 0:
+    subprocess.run(["notify-send", "AnyKeys", "Для перехода на пакетную версию выйдите из сеанса и войдите снова."])

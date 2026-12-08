@@ -1,4 +1,6 @@
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import St from 'gi://St';
@@ -13,19 +15,31 @@ import {accelerator} from './sequences.js';
 export default class AnyKeys extends Extension {
     enable() {
         this._action = Meta.KeyBindingAction.NONE;
-        this._matches = 0;
         this._signals = [];
+        this._statusTimer = 0;
         this._indicator = new PanelMenu.Button(0, 'AnyKeys', true);
-        this._label = new St.Label({text: 'AnyKeys', y_align: Clutter.ActorAlign.CENTER});
-        this._indicator.add_child(this._label);
         try {
+            this._icon = new St.Icon({
+                gicon: new Gio.FileIcon({file: this.dir.get_child('any.png')}),
+                style_class: 'system-status-icon',
+            });
+            this._label = new St.Label({visible: false, y_align: Clutter.ActorAlign.CENTER});
+            const content = new St.BoxLayout();
+            content.add_child(this._icon);
+            content.add_child(this._label);
+            this._indicator.add_child(content);
+
+            const doubleClick = new Clutter.ClickGesture({
+                required_button: Clutter.BUTTON_PRIMARY,
+                n_clicks_required: 2,
+            });
+            doubleClick.connect('recognize', () => this._openEditor());
+            this._indicator.add_action(doubleClick);
             Main.panel.addToStatusArea(this.uuid, this._indicator);
             this._paste = new Paste();
-            this._capture = new Capture(msg => this._show(msg), (origin, rule) => {
-                this._paste.send(origin, rule.text, this._config.paste_overrides, () => {
-                    this._matches++;
-                    this._show('');
-                });
+            this._capture = new Capture((message, transient) => this._show(message, transient), (origin, rule) => {
+                this._paste.send(origin, rule.text, this._config.paste_overrides,
+                    () => this._show(''));
             });
             this._signals.push(global.display.connect('accelerator-activated', (_d, action) => {
                 if (action === this._action) {
@@ -66,9 +80,29 @@ export default class AnyKeys extends Extension {
         this._show('');
     }
 
-    _show(message) {
-        const leader = this._config?.enabled ? this._config.leader : 'Выкл';
-        this._label.text = message || `AnyKeys · ${leader} · ✓${this._matches}`;
+    _show(message, transient = false) {
+        if (this._statusTimer) {
+            GLib.source_remove(this._statusTimer);
+            this._statusTimer = 0;
+        }
+        this._label.text = message;
+        this._label.visible = message !== '';
+        this._icon.visible = message === '';
+        if (transient) {
+            this._statusTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 1000, () => {
+                this._statusTimer = 0;
+                this._show('');
+                return GLib.SOURCE_REMOVE;
+            });
+        }
+    }
+
+    _openEditor() {
+        const app = Shell.AppSystem.get_default().lookup_app('anykeys.desktop');
+        if (app)
+            app.activate();
+        else
+            Main.notify('AnyKeys', 'Ярлык приложения AnyKeys не найден');
     }
 
     _ungrab() {
@@ -89,7 +123,7 @@ export default class AnyKeys extends Extension {
         this._paste?.cancel();
         this._capture = this._paste = this._config = this._tree = null;
         this._indicator?.destroy();
-        this._indicator = this._label = null;
+        this._indicator = this._icon = this._label = null;
         this._settings?.destroy();
         this._settings = null;
     }

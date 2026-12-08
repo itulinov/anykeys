@@ -23,6 +23,10 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS SESSION_MANAGER GNOME_SETUP_DISPLAY
 export LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 "$root/scripts/install-dev.sh"
+mkdir -p "$XDG_DATA_HOME/applications"
+ln -s "$root/target/release/anykeys" "$profile/anykeys"
+sed "s|^Exec=anykeys$|Exec=$profile/anykeys|" "$root/packaging/anykeys.desktop" \
+    > "$XDG_DATA_HOME/applications/anykeys.desktop"
 probe="$XDG_DATA_HOME/gnome-shell/extensions/probe@anykeys.test"
 mkdir "$probe"
 cp "$root/tests/wayland/probe.js" "$probe/extension.js"

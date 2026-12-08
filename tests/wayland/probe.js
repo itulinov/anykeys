@@ -21,12 +21,23 @@ export default class Probe extends Extension {
             const w = global.display.focus_window;
             const frame = w?.get_frame_rect();
             const [px, py] = global.get_pointer();
+            const indicator = Main.panel.statusArea['anykeys@anykeys.local'];
+            const content = indicator?.get_first_child();
+            const icon = content?.get_first_child();
+            const label = content?.get_last_child();
+            const [x, y] = indicator?.get_transformed_position() ?? [];
+            const [width, height] = indicator?.get_transformed_size() ?? [];
             GLib.file_set_contents(GLib.build_filenamev([GLib.get_home_dir(), 'observation']),
                 JSON.stringify({ready: !Main.layoutManager._startingUp && !Main.overview.animationInProgress,
                     pointer: [px, py], frame: frame && [frame.x, frame.y, frame.width, frame.height],
                     mode: Main.actionMode, title: w?.get_title(), app: w?.get_wm_class(),
                     gtk: w?.get_gtk_application_id(), layout: Main.inputMethod?.currentSource?.id,
-                    label: Main.panel.statusArea['anykeys@anykeys.local']?.get_first_child()?.text}));
+                    icon: icon?.visible && icon.gicon?.get_file().get_basename(),
+                    indicator: indicator?.mapped && [x, y, width, height],
+                    label: label?.visible ? label.text : null,
+                    window: w?.get_stable_sequence(),
+                    editors: global.get_window_actors().filter(a =>
+                        a.meta_window.get_title() === 'AnyKeys').length}));
             return GLib.SOURCE_CONTINUE;
         });
     }

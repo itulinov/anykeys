@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+[ "$1" = configure ] || exit 0
+version='@VERSION@'
+root=/var/lib/anykeys/releases
+install -d -m 755 "$root"
+if [ ! -d "$root/$version" ]; then
+    stage=$(mktemp -d "$root/.release.XXXXXXXX")
+    cp -R /usr/share/anykeys/payload/. "$stage/"
+    chmod 755 "$stage"
+    mv -T "$stage" "$root/$version"
+fi
+marker=$(mktemp "$root/.current.XXXXXXXX")
+printf '%s\n' "$version" > "$marker"
+chmod 644 "$marker"
+mv -T "$marker" "$root/current"
+
+for bus in /run/user/*/bus; do
+    [ -S "$bus" ] || continue
+    uid=${bus%/bus}
+    uid=${uid##*/}
+    case "$uid" in *[!0-9]*|0) continue;; esac
+    user=$(id -nu "$uid") || continue
+    systemctl --user --machine="$user@.host" daemon-reload &&
+        systemctl --user --machine="$user@.host" start anykeys-migrate.service ||
+        echo "AnyKeys migration deferred until GNOME starts for $user" >&2
+done
