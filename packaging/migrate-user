@@ -20,7 +20,8 @@ if launcher.is_file():
     for old, new in [('\\', '\\\\'), ('"', '\\"'), ('%', '%%'), ('$', '\\$'), (chr(96), '\\' + chr(96))]:
         binary = binary.replace(old, new)
     template = Path("/usr/share/applications/anykeys.desktop").read_text()
-    if launcher.read_text() == template.replace("Exec=anykeys", f'Exec="{binary}"'):
+    expected = template.replace("Exec=anykeys", f'Exec="{binary}"')
+    if launcher.read_text() in (expected, expected.replace("Icon=anykeys\n", "")):
         paths.append(launcher)
 for path in paths:
     if path.exists() or path.is_symlink():

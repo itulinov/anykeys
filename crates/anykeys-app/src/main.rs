@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 struct Editor {
+    icon: egui::TextureHandle,
     dir: PathBuf,
     cfg: Config,
     original: Option<Vec<u8>>,
@@ -27,13 +28,14 @@ fn xdg(var: &str) -> Option<PathBuf> {
 }
 
 impl Editor {
-    fn new() -> Self {
+    fn new(icon: egui::TextureHandle) -> Self {
         let dir = xdg("XDG_CONFIG_HOME")
             .unwrap_or_else(|| {
                 PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".config")
             })
             .join("anykeys");
         let mut editor = Self {
+            icon,
             dir,
             cfg: core::parse(core::DEFAULT.as_bytes()).expect("bundled config"),
             original: None,
@@ -242,6 +244,68 @@ fn display_keys(seq: &[String]) -> String {
 
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        use egui::ViewportCommand as Cmd;
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        egui::TopBottomPanel::top("title")
+            .exact_height(28.0)
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.image((self.icon.id(), egui::vec2(20.0, 20.0)));
+                    ui.label("AnyKeys");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (label, hint, command) in [
+                            ("×", "Закрыть", Cmd::Close),
+                            ("□", "Изменить размер окна", Cmd::Maximized(!maximized)),
+                            ("−", "Свернуть", Cmd::Minimized(true)),
+                        ] {
+                            let response = ui
+                                .add_sized([28.0, 20.0], egui::Button::new(label))
+                                .on_hover_text(hint);
+                            if response.clicked() {
+                                ctx.send_viewport_cmd(command);
+                            }
+                        }
+                    });
+                });
+                let bar = ui.interact(
+                    ui.max_rect().shrink2(egui::vec2(90.0, 0.0)),
+                    ui.id().with("drag"),
+                    egui::Sense::click_and_drag(),
+                );
+                if bar.double_clicked() {
+                    ctx.send_viewport_cmd(Cmd::Maximized(!maximized));
+                } else if bar.drag_started() {
+                    ctx.send_viewport_cmd(Cmd::StartDrag);
+                }
+            });
+        if !maximized {
+            use egui::ResizeDirection::*;
+            if let Some(pos) = ctx.pointer_hover_pos() {
+                let rect = ctx.screen_rect();
+                let direction = match (
+                    pos.x < 5.0,
+                    pos.x > rect.right() - 5.0,
+                    pos.y < 5.0,
+                    pos.y > rect.bottom() - 5.0,
+                ) {
+                    (true, _, true, _) => Some(NorthWest),
+                    (_, true, true, _) => Some(NorthEast),
+                    (true, _, _, true) => Some(SouthWest),
+                    (_, true, _, true) => Some(SouthEast),
+                    (true, _, _, _) => Some(West),
+                    (_, true, _, _) => Some(East),
+                    (_, _, true, _) => Some(North),
+                    (_, _, _, true) => Some(South),
+                    _ => None,
+                };
+                if let Some(dir) = direction {
+                    if ctx.input(|i| i.pointer.primary_pressed()) {
+                        ctx.send_viewport_cmd(Cmd::BeginResize(dir));
+                    }
+                }
+            }
+        }
         self.record(ctx);
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -314,15 +378,29 @@ impl eframe::App for Editor {
 }
 
 fn main() -> eframe::Result {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../icon/anykeys.png"))
+        .expect("bundled icon");
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([840.0, 610.0])
+            .with_inner_size([840.0, 638.0])
+            .with_decorations(false)
+            .with_icon(icon)
             .with_app_id("anykeys"),
         ..Default::default()
     };
     eframe::run_native(
         "AnyKeys",
         options,
-        Box::new(|_| Ok(Box::new(Editor::new()))),
+        Box::new(move |cc| {
+            Ok(Box::new(Editor::new(cc.egui_ctx.load_texture(
+                "anykeys",
+                image,
+                Default::default(),
+            ))))
+        }),
     )
 }

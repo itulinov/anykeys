@@ -6,6 +6,7 @@ cargo build --locked --release -p anykeys
 ./scripts/install-dev.sh
 bindir="$HOME/.local/bin"
 apps="${XDG_DATA_HOME:-"$HOME/.local/share"}/applications"
+install -Dm644 icon/anykeys.png "${XDG_DATA_HOME:-"$HOME/.local/share"}/icons/hicolor/128x128/apps/anykeys.png"
 install -d "$bindir" "$apps"
 install -m 755 target/release/anykeys "$bindir/anykeys"
 # The desktop launcher also works when ~/.local/bin is outside the session PATH.

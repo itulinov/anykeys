@@ -1,5 +1,6 @@
 // Test observer loaded only in the independently started compositor.
 import GLib from 'gi://GLib';
+import Shell from 'gi://Shell';
 import Meta from 'gi://Meta';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -20,6 +21,7 @@ export default class Probe extends Extension {
             }
             const w = global.display.focus_window;
             const frame = w?.get_frame_rect();
+            const app = w && Shell.WindowTracker.get_default().get_window_app(w);
             const [px, py] = global.get_pointer();
             const indicator = Main.panel.statusArea['anykeys@anykeys.local'];
             const content = indicator?.get_first_child();
@@ -35,6 +37,8 @@ export default class Probe extends Extension {
                     icon: icon?.visible && icon.gicon?.get_file().get_basename(),
                     indicator: indicator?.mapped && [x, y, width, height],
                     label: label?.visible ? label.text : null,
+                    desktop: app?.get_id(), desktopIcon: app?.get_app_info()?.get_icon()?.to_string(),
+                    maximized: w?.maximized_horizontally && w?.maximized_vertically,
                     window: w?.get_stable_sequence(),
                     editors: global.get_window_actors().filter(a =>
                         a.meta_window.get_title() === 'AnyKeys').length}));

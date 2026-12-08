@@ -95,27 +95,46 @@ def panel_icon():
     left, top, width, height = obs()["indicator"]
     x, y = int(left + width / 2), int(top + height / 2)
 
-    def click_panel(times):
+    def click_at(x, y, times):
         px, py = obs()["pointer"]
         session.NotifyPointerMotionRelative(x - px, y - py)
         wait(lambda: obs()["pointer"] == [x, y])
         for _ in range(times):
             session.NotifyPointerButton(272, True)
+            time.sleep(.05)
             session.NotifyPointerButton(272, False)
             time.sleep(.06)
 
-    click_panel(1)
+    click_at(x, y, 1)
     time.sleep(.6)
     assert obs()["editors"] == 0
-    click_panel(2)
+    click_at(x, y, 2)
     launched = wait(lambda: obs() if obs().get("title") == "AnyKeys" else None)["window"]
+    assert obs()["desktop"] == "anykeys.desktop" and obs()["desktopIcon"] == "anykeys"
+
+    def title_button(offset):
+        time.sleep(.6)  # Wait for the compositor window animation.
+        left, top, width, _ = obs()["frame"]
+        click_at(left + width - offset, top + 14, 1)
+
+    left, top, _, _ = wait(lambda: obs()["frame"] if obs()["frame"][2] == 840 else None)
+    click_at(left + 180, top + 14, 1)
+    time.sleep(.6)
+    title_button(50)
+    wait(lambda: obs().get("maximized") and obs()["frame"][2] > 840)
+    title_button(50)
+    wait(lambda: not obs().get("maximized"))
+    left, top, _, _ = wait(lambda: obs()["frame"] if obs()["frame"][2] == 840 else None)
+    time.sleep(.6)  # Start a new click sequence after the restore button.
+    click_at(left + 180, top + 14, 2)
+    wait(lambda: obs().get("maximized") and obs()["frame"][2] > 840)
+    title_button(78)
+    wait(lambda: obs().get("window") != launched)
     other_editor = editor()
-    click_panel(2)
+    click_at(x, y, 2)
     wait(lambda: obs().get("window") == launched)
     assert obs()["editors"] == 1
-    key(56, True)  # Alt+F4 closes the settings window.
-    tap(62)
-    key(56, False)
+    title_button(22)
     wait(lambda: obs()["editors"] == 0)
     for process in (initial_editor, other_editor):
         process.terminate()
