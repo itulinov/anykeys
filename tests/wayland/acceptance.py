@@ -13,6 +13,7 @@ import dbus
 HOME = Path.home()
 DIR = Path(os.environ["XDG_CONFIG_HOME"]) / "anykeys"
 STATUS = Path(os.environ["XDG_RUNTIME_DIR"]) / "anykeys/status.json"
+STOPPED = STATUS.with_name("stopped")
 TEXT = HOME / "received"
 EXT = "anykeys@anykeys.local"
 SNIPPET = "Письмо 🙂\nВторая строка"
@@ -84,32 +85,53 @@ def editor():
 
 def panel_icon():
     initial_editor = editor()
-    wait(lambda: obs().get("icon") == "any.png" and obs().get("indicator"))
-    tap(66)  # F8 starts sequence capture.
-    wait(lambda: obs().get("label") == "Введите цепочку" and not obs()["icon"])
+    wait(lambda: obs().get("icon") == "default.png" and obs().get("indicator"))
+    key(66, True)
+    wait(lambda: obs().get("icon") == "active.png")
+    key(66, False)
+    wait(lambda: obs().get("icon") == "active.png")
     tap(1)  # Escape cancels capture.
-    wait(lambda: obs().get("icon") == "any.png")
+    wait(lambda: obs().get("icon") == "default.png" and obs()["mode"] == 1)
+
+    tap(66)
+    wait(lambda: obs().get("icon") == "active.png")
+    key(30, True)  # An unmatched key cancels while its release is still pending.
+    wait(lambda: obs().get("icon") == "default.png")
+    key(30, False)
+    wait(lambda: obs()["mode"] == 1)
+
+    tap(66)
+    wait(lambda: obs().get("icon") == "active.png")
+    wait(lambda: obs().get("icon") == "default.png" and obs()["mode"] == 1)  # Step timeout.
     chain(66, 17, 50)
-    wait(lambda: TEXT.read_text() == "Привет из AnyKeys!" and obs().get("icon") == "any.png")
+    wait(lambda: TEXT.read_text() == "Привет из AnyKeys!" and obs().get("icon") == "default.png")
+    assert launch("gtk-launch", "anykeys").wait(timeout=5) == 0
+    time.sleep(.6)
+    assert obs()["editors"] == 0 and obs()["icon"] == "default.png"
 
     left, top, width, height = obs()["indicator"]
     x, y = int(left + width / 2), int(top + height / 2)
 
-    def click_at(x, y, times):
+    def click_at(x, y, times=1, button=272):
         px, py = obs()["pointer"]
         session.NotifyPointerMotionRelative(x - px, y - py)
         wait(lambda: obs()["pointer"] == [x, y])
         for _ in range(times):
-            session.NotifyPointerButton(272, True)
+            session.NotifyPointerButton(button, True)
             time.sleep(.05)
-            session.NotifyPointerButton(272, False)
+            session.NotifyPointerButton(button, False)
             time.sleep(.06)
 
-    click_at(x, y, 1)
-    time.sleep(.6)
+    click_at(x, y)
+    items = wait(lambda: obs()["menu"])
     assert obs()["editors"] == 0
-    click_at(x, y, 2)
+    assert [item["label"] for item in items] == ["Настройки", "Выход"]
+    tap(1)  # Dismiss the popup before testing the double click.
+    wait(lambda: obs()["menu"] is None)
+    click_at(x, y, 4)  # Two rapid requests must open only one editor.
     launched = wait(lambda: obs() if obs().get("title") == "AnyKeys" else None)["window"]
+    time.sleep(.6)
+    assert obs()["menu"] is None and obs()["editors"] == 1
     assert obs()["desktop"] == "anykeys.desktop" and obs()["desktopIcon"] == "anykeys"
 
     def title_button(offset):
@@ -117,29 +139,64 @@ def panel_icon():
         left, top, width, _ = obs()["frame"]
         click_at(left + width - offset, top + 14, 1)
 
-    left, top, _, _ = wait(lambda: obs()["frame"] if obs()["frame"][2] == 840 else None)
-    click_at(left + 180, top + 14, 1)
+    title_button(50)
     time.sleep(.6)
-    title_button(50)
-    wait(lambda: obs().get("maximized") and obs()["frame"][2] > 840)
-    title_button(50)
-    wait(lambda: not obs().get("maximized"))
+    assert obs().get("window") == launched and not obs().get("maximized")
+    title_button(78)
+    time.sleep(.6)
+    assert obs().get("window") == launched and not obs().get("maximized")
+
     left, top, _, _ = wait(lambda: obs()["frame"] if obs()["frame"][2] == 840 else None)
-    time.sleep(.6)  # Start a new click sequence after the restore button.
     click_at(left + 180, top + 14, 2)
     wait(lambda: obs().get("maximized") and obs()["frame"][2] > 840)
-    title_button(78)
-    wait(lambda: obs().get("window") != launched)
     other_editor = editor()
-    click_at(x, y, 2)
+
+    def menu_action(label, button=273):
+        click_at(x, y, button=button)
+        wait(lambda: obs()["menu"])
+        time.sleep(.25)  # Wait for the popup animation before using item coordinates.
+        items = obs()["menu"]
+        assert [item["label"] for item in items] == ["Настройки", "Выход"]
+        item = next(item for item in items if item["label"] == label)
+        click_at(item["x"], item["y"])
+
+    menu_action("Настройки", button=272)
     wait(lambda: obs().get("window") == launched)
     assert obs()["editors"] == 1
     title_button(22)
     wait(lambda: obs()["editors"] == 0)
-    for process in (initial_editor, other_editor):
+    menu_action("Настройки")
+    wait(lambda: obs()["editors"] == 1 and obs().get("title") == "AnyKeys")
+    saved_config = (DIR / "config.json").read_bytes()
+    menu_action("Выход", button=272)
+    wait(lambda: STOPPED.exists() and not obs()["indicator"] and obs()["editors"] == 0
+         and not status()["online"])
+    assert (DIR / "config.json").read_bytes() == saved_config
+
+    for mode, expected in (("lock", "unlock-dialog"), ("unlock", "user")):
+        (HOME / "mode-request").write_text(mode)
+        wait(lambda: obs()["sessionMode"] == expected)
+        assert STOPPED.exists() and not obs()["indicator"]
+
+    focused_editor = editor()
+    chain(66, 17, 50)
+    wait(lambda: TEXT.read_text() == "wm" and obs()["mode"] == 1)
+    assert launch("gtk-launch", "anykeys").wait(timeout=5) == 0
+    wait(lambda: not STOPPED.exists() and status()["online"] and obs()["icon"] == "default.png"
+         and obs()["editors"] == 0)
+    time.sleep(.6)
+    assert obs()["editors"] == 0
+    menu_action("Выход")
+    wait(lambda: STOPPED.exists() and obs()["editors"] == 0 and not obs()["indicator"])
+    assert launch(str(HOME / "anykeys")).wait(timeout=5) == 0
+    wait(lambda: not STOPPED.exists() and obs()["icon"] == "default.png" and obs()["editors"] == 0)
+    editor_after_restart = editor()
+    chain(66, 17, 50)
+    wait(lambda: TEXT.read_text() == "Привет из AnyKeys!")
+    for process in (initial_editor, other_editor, focused_editor, editor_after_restart):
         process.terminate()
         process.wait(timeout=5)
-    print("Panel PNG, capture feedback, double-click launch and window activation", flush=True)
+    print("Panel editor, headless launcher, exit, lock/unlock and restored F8 capture", flush=True)
 
 
 def run():
@@ -285,12 +342,14 @@ def run():
     wait(lambda: status()["online"])
     ordinary_input()
     chain(66,17)
+    wait(lambda: obs().get("icon") == "active.png")
     initial_editor.terminate()
-    wait(lambda: obs()["mode"] == 1)
+    wait(lambda: obs()["mode"] == 1 and obs().get("icon") == "default.png")
     editor()
     chain(66,17)
+    wait(lambda: obs().get("icon") == "active.png")
     editor()
-    wait(lambda: obs()["mode"] == 1)
+    wait(lambda: obs()["mode"] == 1 and obs().get("icon") == "default.png")
     tap(30)
     wait(lambda: TEXT.read_text() == "a")
     print("Reload, conflict, last-good, focus loss and disable",flush=True)
@@ -339,18 +398,19 @@ def apps():
     wait(lambda: "ptyxis" in str(obs().get("app") or "").lower())
     print("Ptyxis application ID:", obs().get("gtk"),obs().get("app"), flush=True)
 
-    settings = launch(str(Path("target/release/anykeys").resolve()))
+    settings = launch(str(Path("target/release/anykeys").resolve()), "--settings")
     wait(lambda: obs().get("title") == "AnyKeys")
     time.sleep(.5)
 
-    # Coordinates within the 840x610 egui viewport in the fixed test profile.
+    # Coordinates within the 840x638 window in the fixed test profile.
     def click(x, y):
-        left, top, width, height = obs()["frame"]
-        x += left + (width - 840) // 2
-        y += top + height - 610 - (width - 840) // 2
+        left, top, _, _ = obs()["frame"]
+        x += left
+        y += top
         px, py = obs()["pointer"]
         session.NotifyPointerMotionRelative(x - px, y - py)
         wait(lambda: obs()["pointer"] == [x, y])
+        time.sleep(.15)
         session.NotifyPointerButton(272, True)
         time.sleep(.05)
         session.NotifyPointerButton(272, False)
@@ -358,51 +418,69 @@ def apps():
 
     def save():
         before = status()["active"]
-        click(40, 582)
+        click(60, 613)
         wait(lambda: status()["active"] != before and not status()["error"])
         return json.loads((DIR / "config.json").read_text())["rules"]
 
-    click(35, 12)  # Establish pointer focus on the new Wayland surface.
+    click(50, 110)  # Establish pointer focus on the new Wayland surface.
+    click(160, 55)  # Combinations
     for suffix in (50, 25):
-        click(38, 35)  # Add rule
-        click(160, 92)  # Record physical keys
+        click(95, 169)  # Add rule
+        click(270, 284)  # Record physical keys
+        if suffix == 50:
+            click(60, 55)  # Keep recording while the general tab is visible.
         chain(16, suffix, 28)
-        click(160, 150)
+        if suffix == 50:
+            click(160, 55)
+        click(270, 368)
         tap(suffix)
         rules = save()
         letter = "M" if suffix == 50 else "P"
         assert rules[-1]["sequence"] == ["KEY_Q", "KEY_" + letter]
         assert rules[-1]["text"] == letter.lower(), repr(rules[-1])
 
-    click(160, 92)
+    click(270, 284)
     chain(16, 28)  # Q alone conflicts with Q → M.
     before = (DIR / "config.json").read_bytes()
-    click(40, 582)
+    click(60, 613)
     assert (DIR / "config.json").read_bytes() == before
-    click(160, 92)
+    click(270, 284)
     chain(16, 25, 28)
-    click(160, 150)
+    click(270, 368)
     key(29, True)
     tap(30)  # Select the previous snippet text
     key(29, False)
     tap(48)
     assert save()[-1]["text"] == "b"
 
-    click(125, 55)  # Disable the selected rule
+    click(270, 284)
+    chain(17, 1)  # Escape leaves the previous chain intact.
+    assert save()[-1]["sequence"] == ["KEY_Q", "KEY_P"]
+
+    click(225, 146)  # Disable the selected rule
     assert not save()[-1]["enabled"]
-    click(125, 55)
+    click(225, 146)
     assert save()[-1]["enabled"]
     # Delete a newly added spare rule, then persist the two recorded ones.
-    click(38, 35)
-    click(160, 210)
+    click(95, 169)
+    click(270, 489)
     assert len(save()) == len(rules)
+    click(95, 169)  # Discard an unsaved rule by loading from disk.
+    click(180, 613)
+    assert len(save()) == len(rules)
+
+    time.sleep(.8)  # Allow the editor to refresh the applied revision.
+    revision = status()["active"]
+    click(811, 613)
+    (HOME / "clipboard-request").touch()
+    wait(lambda: (HOME / "clipboard").read_text() == revision)
     settings.terminate()
     settings.wait(timeout=5)
     editor()
     chain(66, 16, 50)
     chain(66, 16, 25)
     wait(lambda: TEXT.read_text() == "mb")
-    print("GUI recording, save, toggle, delete and both rules after close", flush=True)
+    print("GUI recording, cancel, save, reload, revision copy and restored rules", flush=True)
 
 
 if __name__ == "__main__":

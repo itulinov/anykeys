@@ -10,8 +10,8 @@ const MODIFIERS = Clutter.ModifierType.CONTROL_MASK | Clutter.ModifierType.SHIFT
     Clutter.ModifierType.MOD4_MASK;
 
 export class Capture {
-    constructor(showStatus, onMatch) {
-        this._showStatus = showStatus;
+    constructor(setActive, onMatch) {
+        this._setActive = setActive;
         this._onMatch = onMatch;
         this._actor = new St.Widget({reactive: true, can_focus: true});
         Main.uiGroup.add_child(this._actor);
@@ -30,7 +30,7 @@ export class Capture {
         this._timeout = config.timeout_ms;
         this._grab = Main.pushModal(this._actor);
         if (this._grab.get_seat_state() !== Clutter.GrabState.ALL) {
-            this._finish('Захват недоступен');
+            this._finish();
             return;
         }
         if (origin) {
@@ -47,10 +47,10 @@ export class Capture {
         this._rule = null;
         this._hardTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 10000, () => {
             this._hardTimer = 0;
-            this._finish('Отмена');
+            this._finish();
             return GLib.SOURCE_REMOVE;
         });
-        this._showStatus('Отпустите ' + this._leader);
+        this._setActive(true);
     }
 
     leaderReleased() {
@@ -72,7 +72,6 @@ export class Capture {
             this._cancel();
             return GLib.SOURCE_REMOVE;
         });
-        this._showStatus('Введите цепочку');
     }
 
     _clearStepTimer() {
@@ -84,8 +83,9 @@ export class Capture {
     _cancel() {
         this._clearStepTimer();
         this._state = 'cancel';
+        this._setActive(false);
         if (!this._leaderHeld && this._held.size === 0)
-            this._finish('Отмена');
+            this._finish();
     }
 
     _event(event) {
@@ -130,7 +130,6 @@ export class Capture {
             this._rule = next.rule;
             this._clearStepTimer();
             this._state = 'matched';
-            this._showStatus('Отпустите клавиши');
         } else {
             this._waitForStep();
         }
@@ -153,7 +152,7 @@ export class Capture {
         }
         const origin = this._origin;
         const rule = this._rule;
-        this._finish('');
+        this._finish(true);
         this._onMatch(origin, rule);
     }
 
@@ -162,7 +161,7 @@ export class Capture {
             this._cancel();
     }
 
-    _finish(message) {
+    _finish(keepActive = false) {
         if (this._modifierTimer)
             GLib.source_remove(this._modifierTimer);
         this._modifierTimer = 0;
@@ -185,11 +184,12 @@ export class Capture {
             this._grab = null;
             Main.popModal(grab);
         }
-        this._showStatus(message, message !== '');
+        if (!keepActive)
+            this._setActive(false);
     }
 
     destroy() {
-        this._finish('');
+        this._finish();
         this._actor.destroy();
     }
 }

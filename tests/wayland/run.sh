@@ -23,10 +23,10 @@ mkdir -m 700 "$XDG_RUNTIME_DIR"
 unset WAYLAND_DISPLAY DISPLAY DBUS_SESSION_BUS_ADDRESS SESSION_MANAGER GNOME_SETUP_DISPLAY
 export LIBGL_ALWAYS_SOFTWARE=1 GDK_BACKEND=wayland
 "$root/scripts/install-dev.sh"
-install -Dm644 "$root/icon/anykeys.png" "$XDG_DATA_HOME/icons/hicolor/128x128/apps/anykeys.png"
+install -Dm644 "$root/icon/default.png" "$XDG_DATA_HOME/icons/hicolor/128x128/apps/anykeys.png"
 mkdir -p "$XDG_DATA_HOME/applications"
 ln -s "$root/target/release/anykeys" "$profile/anykeys"
-sed "s|^Exec=anykeys$|Exec=$profile/anykeys|" "$root/packaging/anykeys.desktop" \
+sed "s|^Exec=/usr/bin/anykeys$|Exec=$profile/anykeys|" "$root/packaging/anykeys.desktop" \
     > "$XDG_DATA_HOME/applications/anykeys.desktop"
 probe="$XDG_DATA_HOME/gnome-shell/extensions/probe@anykeys.test"
 mkdir "$probe"

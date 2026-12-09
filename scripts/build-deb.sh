@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 dist="$root/dist"
 package=gnome-shell-extension-anykeys
-revision=4
+revision=19
 
 metadata=$(python3 - "$root/extension/metadata.json" <<'PY'
 import json
@@ -46,9 +46,9 @@ install -m 0644 extension/metadata.json "$extensions/"
 install -m 0644 packaging/loader.js "$extensions/extension.js"
 payload="$stage/usr/share/anykeys/payload"
 install -d "$payload"
-install -m 0644 extension/*.js extension/default.json icon/any.png "$payload/"
+install -m 0644 extension/*.js extension/default.json icon/default.png icon/active.png "$payload/"
 install -D -m 0755 packaging/migrate-user "$stage/usr/libexec/anykeys/migrate-user"
-install -Dm644 icon/anykeys.png "$stage/usr/share/icons/hicolor/128x128/apps/anykeys.png"
+install -Dm644 icon/default.png "$stage/usr/share/icons/hicolor/128x128/apps/anykeys.png"
 units="$stage/usr/lib/systemd/user"
 install -D -m 0644 packaging/anykeys-migrate.service "$units/anykeys-migrate.service"
 install -d "$units/org.gnome.Shell@wayland.service.d"

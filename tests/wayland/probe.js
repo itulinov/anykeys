@@ -2,6 +2,7 @@
 import GLib from 'gi://GLib';
 import Shell from 'gi://Shell';
 import Meta from 'gi://Meta';
+import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 export default class Probe extends Extension {
@@ -19,24 +20,37 @@ export default class Probe extends Extension {
                 else
                     Main.sessionMode.popMode('unlock-dialog');
             }
+            const clipboardRequest = GLib.build_filenamev([GLib.get_home_dir(), 'clipboard-request']);
+            if (GLib.file_test(clipboardRequest, GLib.FileTest.EXISTS)) {
+                GLib.unlink(clipboardRequest);
+                St.Clipboard.get_default().get_text(St.ClipboardType.CLIPBOARD, (_clipboard, text) => {
+                    if (text !== null)
+                        GLib.file_set_contents(GLib.build_filenamev([GLib.get_home_dir(), 'clipboard']), text);
+                });
+            }
             const w = global.display.focus_window;
             const frame = w?.get_frame_rect();
             const app = w && Shell.WindowTracker.get_default().get_window_app(w);
             const [px, py] = global.get_pointer();
             const indicator = Main.panel.statusArea['anykeys@anykeys.local'];
-            const content = indicator?.get_first_child();
-            const icon = content?.get_first_child();
-            const label = content?.get_last_child();
+            const icon = indicator?.get_first_child();
             const [x, y] = indicator?.get_transformed_position() ?? [];
             const [width, height] = indicator?.get_transformed_size() ?? [];
+            const menu = indicator?.menu;
+            const items = menu?.isOpen ? menu.box.get_children().map(item => {
+                const [left, top] = item.get_transformed_position();
+                const [w, h] = item.get_transformed_size();
+                return {label: item.label.text, x: Math.floor(left + w / 2), y: Math.floor(top + h / 2)};
+            }) : null;
             GLib.file_set_contents(GLib.build_filenamev([GLib.get_home_dir(), 'observation']),
                 JSON.stringify({ready: !Main.layoutManager._startingUp && !Main.overview.animationInProgress,
                     pointer: [px, py], frame: frame && [frame.x, frame.y, frame.width, frame.height],
-                    mode: Main.actionMode, title: w?.get_title(), app: w?.get_wm_class(),
+                    mode: Main.actionMode, sessionMode: Main.sessionMode.currentMode,
+                    title: w?.get_title(), app: w?.get_wm_class(),
                     gtk: w?.get_gtk_application_id(), layout: Main.inputMethod?.currentSource?.id,
-                    icon: icon?.visible && icon.gicon?.get_file().get_basename(),
-                    indicator: indicator?.mapped && [x, y, width, height],
-                    label: label?.visible ? label.text : null,
+                    icon: icon?.visible ? icon.gicon?.get_file().get_basename() : null,
+                    indicator: indicator?.mapped ? [x, y, width, height] : null,
+                    menu: items,
                     desktop: app?.get_id(), desktopIcon: app?.get_app_info()?.get_icon()?.to_string(),
                     maximized: w?.maximized_horizontally && w?.maximized_vertically,
                     window: w?.get_stable_sequence(),

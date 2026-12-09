@@ -11,6 +11,10 @@ function directory(parent) {
     return dir;
 }
 
+export function runtimeDirectory() {
+    return directory(GLib.get_user_runtime_dir());
+}
+
 function read(file) {
     let bytes;
     try {
@@ -36,7 +40,7 @@ export class Settings {
         this._dir = directory(GLib.get_user_config_dir());
         this._desired = this._dir.get_child('config.json');
         this._good = this._dir.get_child('last-good.json');
-        this._status = directory(GLib.get_user_runtime_dir()).get_child('status.json');
+        this._status = runtimeDirectory().get_child('status.json');
         this._apply = apply;
         this._cancel = cancel;
         if (!this._desired.query_exists(null) && !this._good.query_exists(null))

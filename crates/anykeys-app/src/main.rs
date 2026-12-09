@@ -6,8 +6,18 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+mod appearance;
+use appearance::{ACCENT, BACKGROUND, BORDER, DANGER, MUTED, SURFACE};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    General,
+    Combinations,
+}
+
 struct Editor {
     icon: egui::TextureHandle,
+    tab: Tab,
     dir: PathBuf,
     cfg: Config,
     original: Option<Vec<u8>>,
@@ -36,6 +46,7 @@ impl Editor {
             .join("anykeys");
         let mut editor = Self {
             icon,
+            tab: Tab::General,
             dir,
             cfg: core::parse(core::DEFAULT.as_bytes()).expect("bundled config"),
             original: None,
@@ -147,8 +158,12 @@ impl Editor {
                         s.active.as_deref().unwrap_or("—")
                     ));
                 } else if s.active.as_ref() == Some(&self.cfg.revision) {
+                    appearance::copy_revision(ui, &self.cfg.revision);
                     ui.label(format!("Применена редакция: {}", self.cfg.revision));
                 } else {
+                    if let Some(revision) = &s.active {
+                        appearance::copy_revision(ui, revision);
+                    }
                     ui.label(format!(
                         "Активная редакция: {}",
                         s.active.as_deref().unwrap_or("—")
@@ -200,30 +215,151 @@ impl Editor {
 
     fn rule(&mut self, ui: &mut egui::Ui, i: usize) {
         let rule = &mut self.cfg.rules[i];
+        ui.heading(egui::RichText::new("Настройки правила").strong());
+        ui.add_space(6.0);
+        appearance::checkbox(ui, &mut rule.enabled, "Правило включено");
+        ui.add_space(6.0);
         ui.label("Название");
-        ui.text_edit_singleline(&mut rule.name);
-        ui.checkbox(&mut rule.enabled, "Правило включено");
-        ui.label(format!("Цепочка: {}", display_keys(&rule.sequence)));
+        ui.add(
+            egui::TextEdit::singleline(&mut rule.name)
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::symmetric(10, 7)),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Цепочка");
+            if rule.sequence.is_empty() {
+                ui.label(egui::RichText::new("—").color(MUTED));
+            }
+            for key in &rule.sequence {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_gray(49))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 5))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(key.trim_start_matches("KEY_")).strong());
+                    });
+            }
+        });
         if let Some(seq) = &self.recording {
             ui.label(format!(
                 "Запись: {}   Enter — принять, Esc — отменить",
                 display_keys(seq)
             ));
-        } else if ui.button("Записать цепочку").clicked() {
+        } else if ui
+            .add(appearance::action("Записать цепочку", SURFACE))
+            .clicked()
+        {
             ui.memory_mut(|m| m.stop_text_input());
             self.recording = Some(Vec::new());
         }
+        ui.add_space(9.0);
         ui.label("Текст для вставки");
         ui.add(
             egui::TextEdit::multiline(&mut rule.text)
-                .desired_rows(5)
+                .desired_rows(7)
+                .margin(egui::Margin::symmetric(10, 8))
                 .desired_width(f32::INFINITY),
         );
-        if ui.button("Удалить правило").clicked() {
+        if ui
+            .add(appearance::action("Удалить правило", DANGER))
+            .clicked()
+        {
             self.cfg.rules.remove(i);
             self.selected = (!self.cfg.rules.is_empty()).then(|| i.min(self.cfg.rules.len() - 1));
             self.recording = None;
         }
+    }
+
+    fn general(&mut self, ui: &mut egui::Ui) {
+        ui.heading(egui::RichText::new("Основные настройки AnyKeys").strong());
+        ui.add_space(7.0);
+        appearance::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            appearance::checkbox(ui, &mut self.cfg.enabled, "AnyKeys включён");
+        });
+        ui.add_space(6.0);
+        appearance::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("Параметры управления")
+                    .size(17.0)
+                    .strong(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                let width = 186.0_f32.min((ui.available_width() - 8.0) / 2.0);
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Лидер").color(MUTED));
+                    ui.add_sized(
+                        [width, 33.0],
+                        egui::TextEdit::singleline(&mut self.cfg.leader)
+                            .margin(egui::Margin::symmetric(10, 7)),
+                    )
+                    .on_hover_text("F1–F12, например Ctrl+F8");
+                });
+                ui.vertical(|ui| {
+                    ui.label(egui::RichText::new("Интервал, мс").color(MUTED));
+                    ui.add_sized(
+                        [width, 33.0],
+                        egui::DragValue::new(&mut self.cfg.timeout_ms).range(1..=10000),
+                    );
+                });
+            });
+        });
+        ui.add_space(6.0);
+        appearance::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                egui::RichText::new("Сочетания приложений")
+                    .size(17.0)
+                    .strong(),
+            );
+            ui.label(egui::RichText::new("ID = Ctrl+V или Ctrl+Shift+V").color(MUTED));
+            ui.add(
+                egui::TextEdit::multiline(&mut self.overrides)
+                    .desired_rows(5)
+                    .margin(egui::Margin::symmetric(10, 8))
+                    .desired_width(f32::INFINITY),
+            );
+        });
+        if let Some(seq) = &self.recording {
+            ui.label(format!(
+                "Запись: {}   Enter — принять, Esc — отменить",
+                display_keys(seq)
+            ));
+        }
+    }
+
+    fn rules(&mut self, ui: &mut egui::Ui) {
+        ui.heading(egui::RichText::new("Правила").strong());
+        ui.separator();
+        if ui
+            .add_sized(
+                [ui.available_width(), 32.0],
+                appearance::action("+  Добавить", SURFACE),
+            )
+            .clicked()
+        {
+            self.selected = Some(self.cfg.rules.len());
+            self.recording = None;
+            self.cfg.rules.push(Rule {
+                id: core::new_id(),
+                name: "Новый фрагмент".into(),
+                sequence: vec![],
+                text: String::new(),
+                enabled: true,
+            });
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (i, rule) in self.cfg.rules.iter().enumerate() {
+                if appearance::rule_row(ui, &rule.name, rule.enabled, self.selected == Some(i))
+                    .clicked()
+                {
+                    self.selected = Some(i);
+                    self.recording = None;
+                }
+            }
+        });
     }
 }
 
@@ -248,28 +384,28 @@ impl eframe::App for Editor {
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         egui::TopBottomPanel::top("title")
             .exact_height(28.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(SURFACE)
+                    .inner_margin(egui::Margin::symmetric(8, 3)),
+            )
             .show(ctx, |ui| {
+                ui.spacing_mut().interact_size.y = 20.0;
+                ui.spacing_mut().button_padding.y = 2.0;
                 ui.horizontal_centered(|ui| {
-                    ui.image((self.icon.id(), egui::vec2(20.0, 20.0)));
-                    ui.label("AnyKeys");
+                    ui.image((self.icon.id(), egui::vec2(16.0, 16.0)));
+                    ui.label(egui::RichText::new("AnyKeys").strong().size(16.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        for (label, hint, command) in [
-                            ("×", "Закрыть", Cmd::Close),
-                            ("□", "Изменить размер окна", Cmd::Maximized(!maximized)),
-                            ("−", "Свернуть", Cmd::Minimized(true)),
-                        ] {
-                            let response = ui
-                                .add_sized([28.0, 20.0], egui::Button::new(label))
-                                .on_hover_text(hint);
-                            if response.clicked() {
-                                ctx.send_viewport_cmd(command);
-                            }
+                        let close = ui
+                            .add_sized([28.0, 20.0], egui::Button::new("×"))
+                            .on_hover_text("Закрыть");
+                        if close.clicked() {
+                            ctx.send_viewport_cmd(Cmd::Close);
                         }
                     });
                 });
                 let bar = ui.interact(
-                    ui.max_rect().shrink2(egui::vec2(90.0, 0.0)),
+                    ui.max_rect().shrink2(egui::vec2(34.0, 0.0)),
                     ui.id().with("drag"),
                     egui::Sense::click_and_drag(),
                 );
@@ -307,78 +443,118 @@ impl eframe::App for Editor {
             }
         }
         self.record(ctx);
-        egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(self.recording.is_none(), egui::Button::new("Сохранить"))
-                    .clicked()
-                {
-                    self.message = self.save().err().unwrap_or_else(|| "Файл сохранён".into());
-                }
-                if ui.button("Загрузить с диска").clicked() {
-                    self.load();
-                }
-                ui.label(&self.message);
-            });
-            self.status(ui);
-        });
-        egui::SidePanel::left("rules")
-            .resizable(true)
+        egui::TopBottomPanel::top("tabs")
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .stroke(egui::Stroke::new(1.0, BORDER)),
+            )
             .show(ctx, |ui| {
-                ui.heading("Фрагменты");
-                if ui.button("Добавить").clicked() {
-                    self.selected = Some(self.cfg.rules.len());
-                    self.recording = None;
-                    self.cfg.rules.push(Rule {
-                        id: core::new_id(),
-                        name: "Новый фрагмент".into(),
-                        sequence: vec![],
-                        text: String::new(),
-                        enabled: true,
-                    });
-                }
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for (i, r) in self.cfg.rules.iter().enumerate() {
-                        if ui
-                            .selectable_label(self.selected == Some(i), &r.name)
-                            .clicked()
-                        {
-                            self.selected = Some(i);
-                            self.recording = None;
+                ui.horizontal(|ui| {
+                    for (tab, label) in [
+                        (Tab::General, "Основные"),
+                        (Tab::Combinations, "Комбинации"),
+                    ] {
+                        let fill = if self.tab == tab { ACCENT } else { SURFACE };
+                        if ui.add(appearance::action(label, fill)).clicked() {
+                            self.tab = tab;
                         }
                     }
                 });
             });
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                if let Some(i) = self.selected {
-                    self.rule(ui, i);
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .stroke(egui::Stroke::new(1.0, BORDER)),
+            )
+            .show(ctx, |ui| {
+                if !self.message.is_empty() {
+                    ui.label(&self.message);
                 }
-                ui.separator();
-                ui.heading("Настройки вставки");
-                ui.checkbox(&mut self.cfg.enabled, "AnyKeys включён");
-                ui.horizontal(|ui| {
-                    ui.label("Лидер");
-                    ui.text_edit_singleline(&mut self.cfg.leader)
-                        .on_hover_text("F1–F12, например Ctrl+F8");
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            self.recording.is_none(),
+                            appearance::action("Сохранить", ACCENT),
+                        )
+                        .clicked()
+                    {
+                        self.message = self.save().err().unwrap_or_default();
+                    }
+                    if ui
+                        .add(appearance::action("Загрузить с диска", SURFACE))
+                        .clicked()
+                    {
+                        self.load();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
+                        self.status(ui);
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.label("Интервал, мс");
-                    ui.add(egui::DragValue::new(&mut self.cfg.timeout_ms).range(1..=10000));
-                });
-                ui.label("Сочетания приложений · ID = Ctrl+V или Ctrl+Shift+V");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.overrides)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY),
-                );
             });
-        });
+        if self.tab == Tab::Combinations {
+            egui::SidePanel::left("rules")
+                .resizable(true)
+                .default_width(195.0)
+                .width_range(145.0..=280.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BACKGROUND)
+                        .inner_margin(egui::Margin::symmetric(13, 16)),
+                )
+                .show(ctx, |ui| {
+                    appearance::card().show(ui, |ui| {
+                        ui.set_min_size(ui.available_size());
+                        self.rules(ui);
+                    });
+                });
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(BACKGROUND)
+                    .inner_margin(egui::Margin::symmetric(16, 16)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.tab {
+                        Tab::General => self.general(ui),
+                        Tab::Combinations => {
+                            if let Some(i) = self.selected {
+                                self.rule(ui, i);
+                            }
+                        }
+                    });
+            });
     }
 }
 
-fn main() -> eframe::Result {
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../icon/anykeys.png"))
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut args = std::env::args_os().skip(1);
+    match (args.next(), args.next()) {
+        (None, None) => {
+            if let Some(runtime) = xdg("XDG_RUNTIME_DIR") {
+                match std::fs::remove_file(runtime.join("anykeys/stopped")) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        let message = format!("Не удалось возобновить работу AnyKeys: {error}");
+                        return Err(message.into());
+                    }
+                }
+            }
+            return Ok(());
+        }
+        (Some(arg), None) if arg == "--settings" => {}
+        _ => return Err("Неизвестные параметры запуска AnyKeys".into()),
+    }
+
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../icon/default.png"))
         .expect("bundled icon");
     let image = egui::ColorImage::from_rgba_unmultiplied(
         [icon.width as usize, icon.height as usize],
@@ -396,11 +572,13 @@ fn main() -> eframe::Result {
         "AnyKeys",
         options,
         Box::new(move |cc| {
+            appearance::apply(&cc.egui_ctx);
             Ok(Box::new(Editor::new(cc.egui_ctx.load_texture(
                 "anykeys",
                 image,
                 Default::default(),
             ))))
         }),
-    )
+    )?;
+    Ok(())
 }
