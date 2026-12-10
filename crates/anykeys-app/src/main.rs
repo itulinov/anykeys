@@ -1,4 +1,4 @@
-use anykeys_core::{self as core, Config, Rule};
+use anykeys_core::{self as core, Config, Rule, RuleAction};
 use eframe::egui::{self, Key};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,6 +13,7 @@ use appearance::{ACCENT, BACKGROUND, BORDER, DANGER, MUTED, SURFACE};
 enum Tab {
     General,
     Combinations,
+    Chatgpt,
 }
 
 struct Editor {
@@ -29,6 +30,8 @@ struct Editor {
     check: Option<Receiver<Option<bool>>>,
     last_check: f64,
     status_path: Option<PathBuf>,
+    chatgpt_open: Option<Receiver<Result<(), String>>>,
+    chatgpt_error: String,
 }
 
 fn xdg(var: &str) -> Option<PathBuf> {
@@ -58,6 +61,8 @@ impl Editor {
             check: None,
             last_check: -10.0,
             status_path: xdg("XDG_RUNTIME_DIR").map(|p| p.join("anykeys/status.json")),
+            chatgpt_open: None,
+            chatgpt_error: String::new(),
         };
         editor.load();
         editor
@@ -254,13 +259,17 @@ impl Editor {
             self.recording = Some(Vec::new());
         }
         ui.add_space(9.0);
-        ui.label("Текст для вставки");
-        ui.add(
-            egui::TextEdit::multiline(&mut rule.text)
-                .desired_rows(7)
-                .margin(egui::Margin::symmetric(10, 8))
-                .desired_width(f32::INFINITY),
-        );
+        if rule.action == RuleAction::Chatgpt {
+            ui.label("Отправить выделение в ChatGPT");
+        } else {
+            ui.label("Текст для вставки");
+            ui.add(
+                egui::TextEdit::multiline(&mut rule.text)
+                    .desired_rows(7)
+                    .margin(egui::Margin::symmetric(10, 8))
+                    .desired_width(f32::INFINITY),
+            );
+        }
         if ui
             .add(appearance::action("Удалить правило", DANGER))
             .clicked()
@@ -269,6 +278,119 @@ impl Editor {
             self.selected = (!self.cfg.rules.is_empty()).then(|| i.min(self.cfg.rules.len() - 1));
             self.recording = None;
         }
+    }
+
+    fn chatgpt(&mut self, ui: &mut egui::Ui) {
+        if let Some(result) = self.chatgpt_open.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.chatgpt_open = None;
+            self.chatgpt_error = result.err().unwrap_or_default();
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    self.chatgpt_open.is_none(),
+                    appearance::action("Открыть Firefox", ACCENT),
+                )
+                .clicked()
+            {
+                self.open_firefox();
+            }
+            if ui
+                .add(appearance::action("Добавить правило G → S", SURFACE))
+                .clicked()
+            {
+                let i = self
+                    .cfg
+                    .rules
+                    .iter()
+                    .position(|r| r.action == RuleAction::Chatgpt)
+                    .unwrap_or_else(|| {
+                        self.cfg.rules.push(Rule {
+                            id: core::new_id(),
+                            name: "Отправить выделение в ChatGPT".into(),
+                            sequence: vec!["KEY_G".into(), "KEY_S".into()],
+                            text: String::new(),
+                            enabled: true,
+                            action: RuleAction::Chatgpt,
+                        });
+                        self.cfg.rules.len() - 1
+                    });
+                self.selected = Some(i);
+                self.recording = None;
+                self.tab = Tab::Combinations;
+            }
+        });
+        if !self.chatgpt_error.is_empty() {
+            ui.colored_label(ui.visuals().error_fg_color, &self.chatgpt_error);
+        } else if let Some(message) = self
+            .status_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path.with_file_name("chatgpt-status")).ok())
+        {
+            ui.label(message);
+        }
+        if let Some(attempt) = self
+            .status_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path.with_file_name("chatgpt-attempt")).ok())
+        {
+            ui.label("Последняя попытка");
+            ui.label(attempt);
+        }
+        ui.label("Скрипт Python");
+        ui.label(
+            "Сохраните изменения перед запуском. При первом запуске войдите в ChatGPT в Firefox.",
+        );
+        let script = self
+            .cfg
+            .chatgpt_script
+            .get_or_insert_with(|| core::CHATGPT_SCRIPT.into());
+        ui.add(
+            egui::TextEdit::multiline(script)
+                .code_editor()
+                .desired_rows(18)
+                .desired_width(f32::INFINITY),
+        );
+    }
+
+    fn open_firefox(&mut self) {
+        self.chatgpt_error.clear();
+        let (tx, rx) = mpsc::channel();
+        let revision = self.cfg.revision.clone();
+        self.chatgpt_open = Some(rx);
+        std::thread::spawn(move || {
+            let result = Command::new("gdbus")
+                .args([
+                    "call",
+                    "--session",
+                    "--timeout",
+                    "4",
+                    "--dest",
+                    "org.gnome.Shell",
+                    "--object-path",
+                    "/io/github/itulinov/AnyKeys",
+                    "--method",
+                    "io.github.itulinov.AnyKeys.OpenFirefox",
+                    &revision,
+                ])
+                .output()
+                .ok()
+                .filter(|output| output.status.success())
+                .ok_or("Не удалось связаться с расширением AnyKeys.".into())
+                .and_then(|output| {
+                    let output = String::from_utf8_lossy(&output.stdout);
+                    match output
+                        .trim()
+                        .strip_prefix("('")
+                        .and_then(|s| s.strip_suffix("',)"))
+                    {
+                        Some("") => Ok(()),
+                        Some(message) => Err(message.into()),
+                        None => Err("Не удалось открыть Firefox.".into()),
+                    }
+                });
+            let _ = tx.send(result);
+        });
     }
 
     fn general(&mut self, ui: &mut egui::Ui) {
@@ -348,6 +470,7 @@ impl Editor {
                 sequence: vec![],
                 text: String::new(),
                 enabled: true,
+                action: RuleAction::Paste,
             });
         }
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -455,6 +578,7 @@ impl eframe::App for Editor {
                     for (tab, label) in [
                         (Tab::General, "Основные"),
                         (Tab::Combinations, "Комбинации"),
+                        (Tab::Chatgpt, "ChatGPT"),
                     ] {
                         let fill = if self.tab == tab { ACCENT } else { SURFACE };
                         if ui.add(appearance::action(label, fill)).clicked() {
@@ -524,6 +648,7 @@ impl eframe::App for Editor {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.tab {
                         Tab::General => self.general(ui),
+                        Tab::Chatgpt => self.chatgpt(ui),
                         Tab::Combinations => {
                             if let Some(i) = self.selected {
                                 self.rule(ui, i);

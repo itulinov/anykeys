@@ -9,9 +9,20 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import {Capture} from './capture.js';
+import {ChatGPT} from './chatgpt.js';
 import {runtimeDirectory, Settings} from './config.js';
-import {Paste} from './paste.js';
+import {isTerminal, Paste} from './paste.js';
 import {accelerator} from './sequences.js';
+
+const CHATGPT_INTERFACE = `
+<node>
+  <interface name="io.github.itulinov.AnyKeys">
+    <method name="OpenFirefox">
+      <arg type="s" name="revision" direction="in"/>
+      <arg type="s" name="error" direction="out"/>
+    </method>
+  </interface>
+</node>`;
 
 // The package loader can import multiple releases into the same Shell process.
 const Indicator = GObject.registerClass({
@@ -107,18 +118,43 @@ export default class AnyKeys extends Extension {
             });
             this._indicator.add_child(this._icon);
 
+            this._indicator.menu.addAction('Открыть Kitty для ChatGPT', () => this._openKitty());
             this._indicator.menu.addAction('Настройки', () => this._openEditor());
             this._indicator.menu.addAction('Выход', event => this._queueQuit(event.get_time()));
             Main.panel.addToStatusArea(this.uuid, this._indicator);
-            this._paste = new Paste();
+            this._chatgpt = new ChatGPT(runtimeDirectory());
+            this._chatgptControl = Gio.DBusExportedObject.wrapJSObject(CHATGPT_INTERFACE, {
+                OpenFirefox: revision => this._openFirefox(revision),
+            });
+            this._chatgptControl.export(Gio.DBus.session, '/io/github/itulinov/AnyKeys');
+            this._paste = new Paste(this.dir);
+            const progress = message => this._chatgpt.attempt(message);
             this._capture = new Capture(active => this._setActive(active), (origin, rule) => {
+                if (rule.action === 'chatgpt') {
+                    if (this._chatgpt.ready) {
+                        progress('Цепочка распознана. Копируется выделение.');
+                        this._paste.copy(origin, progress, (text, reason) => {
+                            this._setActive(false);
+                            if (text !== null && this._chatgpt.ready)
+                                this._chatgpt.send(text);
+                            else
+                                progress(reason ?? 'Скрипт Firefox не готов принять запрос.');
+                        });
+                    } else {
+                        progress('Цепочка распознана. Скрипт Firefox не готов принять запрос.');
+                        this._setActive(false);
+                    }
+                    return;
+                }
                 this._paste.send(origin, rule.text, this._config.paste_overrides,
                     () => this._setActive(false));
             });
             this._signals.push(global.display.connect('accelerator-activated', (_d, action) => {
                 if (action === this._action) {
                     this._paste.cancel();
-                    this._capture.start(this._tree, this._config);
+                    const terminal = isTerminal(global.display.focus_window);
+                    const trace = terminal && this._config.rules.some(rule => rule.enabled && rule.action === 'chatgpt');
+                    this._capture.start(this._tree, this._config, trace ? progress : null);
                 }
             }));
             this._signals.push(global.display.connect('accelerator-deactivated', (_d, action) => {
@@ -211,6 +247,38 @@ export default class AnyKeys extends Extension {
         }
     }
 
+    _openKitty() {
+        const runtime = runtimeDirectory().get_path();
+        const candidates = [GLib.find_program_in_path('kitty'),
+            GLib.build_filenamev([GLib.get_home_dir(), '.local', 'bin', 'kitty']),
+            '/usr/bin/kitty'].filter(Boolean);
+        const kitty = candidates.find(path => GLib.file_test(path, GLib.FileTest.IS_EXECUTABLE));
+        if (!kitty) {
+            Main.notify('AnyKeys', 'Не найден исполняемый файл Kitty.');
+            return;
+        }
+        try {
+            Gio.Subprocess.new([kitty, '--single-instance=no', '-o', 'allow_remote_control=socket-only',
+                '--listen-on', `unix:${runtime}/kitty-{kitty_pid}.sock`, '--title', 'Kitty — AnyKeys'],
+            Gio.SubprocessFlags.NONE);
+        } catch {
+            Main.notify('AnyKeys', 'Не удалось открыть Kitty для ChatGPT.');
+        }
+    }
+
+    _openFirefox(revision) {
+        if (revision !== this._config?.revision)
+            return 'Дождитесь применения сохранённых настроек.';
+        try {
+            const script = this._config.chatgpt_script ?? new TextDecoder().decode(
+                this.dir.get_child('chatgpt.py').load_contents(null)[1]);
+            this._chatgpt.open(script);
+            return '';
+        } catch {
+            return 'Не удалось прочитать или запустить скрипт Python.';
+        }
+    }
+
     _ungrab() {
         if (this._action !== Meta.KeyBindingAction.NONE) {
             Main.wm.allowKeybinding(Meta.external_binding_name_for_action(this._action), Shell.ActionMode.NONE);
@@ -237,6 +305,9 @@ export default class AnyKeys extends Extension {
         this._ungrab();
         this._capture?.destroy();
         this._paste?.cancel();
+        this._chatgptControl?.unexport();
+        this._chatgpt?.destroy();
+        this._chatgptControl = this._chatgpt = null;
         this._capture = this._paste = this._config = this._tree = null;
         this._indicator?.destroy();
         this._indicator = this._icon = this._defaultIcon = this._activeIcon = null;

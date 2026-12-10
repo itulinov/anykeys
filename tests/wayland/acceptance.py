@@ -13,6 +13,7 @@ import dbus
 HOME = Path.home()
 DIR = Path(os.environ["XDG_CONFIG_HOME"]) / "anykeys"
 STATUS = Path(os.environ["XDG_RUNTIME_DIR"]) / "anykeys/status.json"
+RUNTIME = Path(os.environ["XDG_RUNTIME_DIR"])
 STOPPED = STATUS.with_name("stopped")
 TEXT = HOME / "received"
 EXT = "anykeys@anykeys.local"
@@ -29,7 +30,9 @@ def wait(check, timeout=6):
         except (FileNotFoundError, json.JSONDecodeError):
             pass
         time.sleep(0.035)
-    raise AssertionError(f"Timeout at {check.__code__.co_firstlineno}, observation: {obs()}")
+    attempt = STATUS.with_name("chatgpt-attempt")
+    detail = f", attempt: {attempt.read_text()!r}" if attempt.exists() else ""
+    raise AssertionError(f"Timeout at {check.__code__.co_firstlineno}, observation: {obs()}{detail}")
 
 
 def obs():
@@ -75,6 +78,25 @@ def chain(*codes):
     for code in codes:
         tap(code)
     time.sleep(0.06)
+
+
+def move_in_window(x, y):
+    left, top, _, _ = obs()["frame"]
+    x += left
+    y += top
+    px, py = obs()["pointer"]
+    session.NotifyPointerMotionRelative(x - px, y - py)
+    wait(lambda: obs()["pointer"] == [x, y])
+
+
+def click_in_window(x, y, times=1):
+    move_in_window(x, y)
+    time.sleep(.15)
+    for _ in range(times):
+        session.NotifyPointerButton(272, True)
+        time.sleep(.05)
+        session.NotifyPointerButton(272, False)
+        time.sleep(.08)
 
 
 def editor():
@@ -125,7 +147,7 @@ def panel_icon():
     click_at(x, y)
     items = wait(lambda: obs()["menu"])
     assert obs()["editors"] == 0
-    assert [item["label"] for item in items] == ["Настройки", "Выход"]
+    assert [item["label"] for item in items] == ["Открыть Kitty для ChatGPT", "Настройки", "Выход"]
     tap(1)  # Dismiss the popup before testing the double click.
     wait(lambda: obs()["menu"] is None)
     click_at(x, y, 4)  # Two rapid requests must open only one editor.
@@ -156,7 +178,7 @@ def panel_icon():
         wait(lambda: obs()["menu"])
         time.sleep(.25)  # Wait for the popup animation before using item coordinates.
         items = obs()["menu"]
-        assert [item["label"] for item in items] == ["Настройки", "Выход"]
+        assert [item["label"] for item in items] == ["Открыть Kitty для ChatGPT", "Настройки", "Выход"]
         item = next(item for item in items if item["label"] == label)
         click_at(item["x"], item["y"])
 
@@ -197,6 +219,135 @@ def panel_icon():
         process.terminate()
         process.wait(timeout=5)
     print("Panel editor, headless launcher, exit, lock/unlock and restored F8 capture", flush=True)
+
+
+def chatgpt():
+    original = json.loads((DIR / "config.json").read_text())
+    cfg = json.loads(json.dumps(original))
+    cfg["rules"].append(dict(id="chatgpt", name="ChatGPT", enabled=True,
+                            sequence=["KEY_G", "KEY_S"], text="", action="chatgpt"))
+    requests = HOME / "chatgpt-requests"
+    cfg["chatgpt_script"] = f"""import json
+import sys
+
+print(json.dumps(dict(state="ready", message="Test Firefox ready")), flush=True)
+for line in sys.stdin:
+    with open({str(requests)!r}, "a") as log:
+        log.write(line)
+    print(json.dumps(dict(state="sent", message="Test request sent")), flush=True)
+"""
+    python = Path(os.environ["XDG_DATA_HOME"]) / "anykeys/playwright-venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    process_status = STATUS.with_name("chatgpt-status")
+    attempt = STATUS.with_name("chatgpt-attempt")
+
+    def open_firefox():
+        assert not apply(cfg)["error"]
+        error = bus.call_blocking("org.gnome.Shell", "/io/github/itulinov/AnyKeys",
+                                  "io.github.itulinov.AnyKeys", "OpenFirefox", "s",
+                                  (cfg["revision"],))
+        assert not error
+
+    assert not apply(cfg)["error"]
+    settings = launch(str(Path("target/release/anykeys").resolve()), "--settings")
+    wait(lambda: obs().get("title") == "AnyKeys")
+    time.sleep(.5)
+    click_in_window(230, 55)  # ChatGPT tab
+    click_in_window(150, 240)  # Script editor
+    key(29, True)
+    tap(107)  # Ctrl+End
+    key(29, False)
+    chain(28, 25, 30, 31, 31)  # Append a line containing "pass".
+    click_in_window(60, 613)  # Save
+    wait(lambda: status()["active"] != cfg["revision"] and not status()["error"])
+    cfg = json.loads((DIR / "config.json").read_text())
+    assert cfg["chatgpt_script"].endswith("pass")
+    click_in_window(86, 100)  # Open Firefox
+    wait(lambda: process_status.read_text() == "Test Firefox ready")
+    settings.terminate()
+    settings.wait(timeout=5)
+
+    app = editor()
+    window = obs()["window"]
+    chain(66, 17, 50)
+    wait(lambda: TEXT.read_text() == original["rules"][0]["text"])
+    key(29, True)
+    tap(30)  # Ctrl+A
+    key(29, False)
+    chain(66, 34, 31)
+    wait(lambda: process_status.read_text() == "Test request sent")
+    assert obs()["window"] == window
+    assert [json.loads(line)["text"] for line in requests.read_text().splitlines()] == [
+        original["rules"][0]["text"]
+    ]
+
+    chain(66, 34)
+    key(31, True)
+    time.sleep(.65)
+    assert len(requests.read_text().splitlines()) == 1
+    key(31, False)
+    wait(lambda: len(requests.read_text().splitlines()) == 2)
+
+    tap(106)  # Clear the selection while the old clipboard text remains.
+    chain(66, 34, 31)
+    time.sleep(1.4)
+    assert len(requests.read_text().splitlines()) == 2
+    assert obs()["window"] == window
+
+    terminal = launch("kitty", "--config", "NONE", "-o", "hide_window_decorations=yes",
+                      "-o", "window_padding_width=0", "-o", "allow_remote_control=socket-only",
+                      "--listen-on", f"unix:{RUNTIME}/anykeys/kitty-{{kitty_pid}}.sock",
+                      "--title", "AnyKeys ChatGPT terminal",
+                      sys.executable, "-c", "import time; print('\\n    AnyKeysTerminal', flush=True); time.sleep(30)")
+    wait(lambda: obs().get("title") == "AnyKeys ChatGPT terminal")
+    time.sleep(.35)
+    move_in_window(24, 30)
+    time.sleep(.1)
+    session.NotifyPointerButton(272, True)
+    time.sleep(.08)
+    move_in_window(230, 30)
+    time.sleep(.08)
+    session.NotifyPointerButton(272, False)
+    time.sleep(.1)
+    tap(66)
+    wait(lambda: "Распознана клавиша F8" in attempt.read_text())
+    tap(34)
+    wait(lambda: "Распознана клавиша G." in attempt.read_text())
+    tap(31)
+    wait(lambda: len(requests.read_text().splitlines()) == 3)
+    assert json.loads(requests.read_text().splitlines()[-1])["text"] == " AnyKeysTerminal"
+    wait(lambda: "Текст передаётся скрипту Firefox." in attempt.read_text())
+    click_in_window(230, 60)
+    chain(66, 34, 31)
+    wait(lambda: "нет выделенного текста" in attempt.read_text())
+    assert len(requests.read_text().splitlines()) == 3
+    terminal.terminate()
+    terminal.wait(timeout=5)
+
+    copies = HOME / "terminal-copy-keys"
+    delayed = launch(sys.executable, "tests/wayland/terminal.py", str(copies))
+    wait(lambda: obs().get("title") == "AnyKeys delayed terminal")
+    chain(66, 34, 31)
+    wait(lambda: len(requests.read_text().splitlines()) == 4)
+    assert copies.read_text() == "2"
+    assert json.loads(requests.read_text().splitlines()[-1])["text"] == "Delayed terminal selection"
+
+    chain(66, 34, 31)
+    wait(lambda: obs().get("title") != "AnyKeys delayed terminal")
+    wait(lambda: "исходное окно потеряло фокус" in attempt.read_text())
+    time.sleep(.25)
+    assert copies.read_text() == "3"
+    assert len(requests.read_text().splitlines()) == 4
+    delayed.wait(timeout=5)
+
+    cfg["chatgpt_script"] = "def broken("
+    open_firefox()
+    wait(lambda: "строка 1" in process_status.read_text())
+    assert not apply(original)["error"]
+    app.terminate()
+    app.wait(timeout=5)
+    print("ChatGPT action, Kitty selection, terminal copy retry, focus cancellation and script restart", flush=True)
 
 
 def run():
@@ -403,18 +554,7 @@ def apps():
     time.sleep(.5)
 
     # Coordinates within the 840x638 window in the fixed test profile.
-    def click(x, y):
-        left, top, _, _ = obs()["frame"]
-        x += left
-        y += top
-        px, py = obs()["pointer"]
-        session.NotifyPointerMotionRelative(x - px, y - py)
-        wait(lambda: obs()["pointer"] == [x, y])
-        time.sleep(.15)
-        session.NotifyPointerButton(272, True)
-        time.sleep(.05)
-        session.NotifyPointerButton(272, False)
-        time.sleep(.08)
+    click = click_in_window
 
     def save():
         before = status()["active"]
@@ -509,6 +649,7 @@ if __name__ == "__main__":
         else:
             panel_icon()
             if os.environ.get("ANYKEYS_TEST_APPS_ONLY") != "1":
+                chatgpt()
                 run()
             apps()
     finally:

@@ -19,7 +19,7 @@ export class Capture {
         this._held = new Set();
     }
 
-    start(tree, config) {
+    start(tree, config, progress) {
         if (this._grab)
             return;
         const origin = global.display.focus_window;
@@ -28,18 +28,20 @@ export class Capture {
         this._node = tree;
         this._leader = config.leader.split('+').pop();
         this._timeout = config.timeout_ms;
+        this._progress = progress;
         this._grab = Main.pushModal(this._actor);
         if (this._grab.get_seat_state() !== Clutter.GrabState.ALL) {
+            this._progress?.('Не удалось захватить клавиатуру.');
             this._finish();
             return;
         }
         if (origin) {
             this._origin = origin;
-            this._closedSignal = origin.connect('unmanaged', () => this._cancel());
+            this._closedSignal = origin.connect('unmanaged', () => this._cancel('Исходное окно закрыто.'));
             this._focusSignal = global.display.connect('notify::focus-window', () => {
                 const current = global.display.focus_window;
                 if (current && current !== origin)
-                    this._cancel();
+                    this._cancel('Цепочка отменена из-за смены фокуса.');
             });
         }
         this._leaderHeld = true;
@@ -47,9 +49,12 @@ export class Capture {
         this._rule = null;
         this._hardTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 10000, () => {
             this._hardTimer = 0;
+            if (this._state !== 'cancel')
+                this._progress?.('Истекло время захвата клавиатуры.');
             this._finish();
             return GLib.SOURCE_REMOVE;
         });
+        this._progress?.(`Распознана клавиша ${config.leader} в терминале.`);
         this._setActive(true);
     }
 
@@ -69,7 +74,7 @@ export class Capture {
         this._clearStepTimer();
         this._stepTimer = GLib.timeout_add(GLib.PRIORITY_DEFAULT, this._timeout, () => {
             this._stepTimer = 0;
-            this._cancel();
+            this._cancel('Истекло время ожидания следующей клавиши.');
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -80,8 +85,10 @@ export class Capture {
         this._stepTimer = 0;
     }
 
-    _cancel() {
+    _cancel(reason) {
         this._clearStepTimer();
+        if (reason && this._state !== 'cancel')
+            this._progress?.(reason);
         this._state = 'cancel';
         this._setActive(false);
         if (!this._leaderHeld && this._held.size === 0)
@@ -93,7 +100,7 @@ export class Capture {
             return Clutter.EVENT_PROPAGATE;
         const type = event.type();
         if (type === Clutter.EventType.BUTTON_PRESS) {
-            this._cancel();
+            this._cancel('Цепочка отменена нажатием мыши.');
             return Clutter.EVENT_STOP;
         }
         if (type !== Clutter.EventType.KEY_PRESS && type !== Clutter.EventType.KEY_RELEASE)
@@ -119,9 +126,10 @@ export class Capture {
         if (this._held.has(code))
             return Clutter.EVENT_STOP;
         this._held.add(code);
-        const next = this._node.next.get(physicalKeys.get(code));
+        const key = physicalKeys.get(code);
+        const next = this._node.next.get(key);
         if (this._state !== 'sequence' || !next) {
-            this._cancel();
+            this._cancel('Цепочка отменена: клавиша не соответствует правилу.');
             return Clutter.EVENT_STOP;
         }
 
@@ -131,6 +139,7 @@ export class Capture {
             this._clearStepTimer();
             this._state = 'matched';
         } else {
+            this._progress?.(`Распознана клавиша ${key.slice(4)}. Ожидается продолжение.`);
             this._waitForStep();
         }
         return Clutter.EVENT_STOP;
@@ -152,13 +161,15 @@ export class Capture {
         }
         const origin = this._origin;
         const rule = this._rule;
+        if (rule.action !== 'chatgpt')
+            this._progress?.('Распознано правило вставки текста.');
         this._finish(true);
         this._onMatch(origin, rule);
     }
 
     cancel() {
         if (this._grab)
-            this._cancel();
+            this._cancel('Цепочка отменена при обновлении настроек.');
     }
 
     _finish(keepActive = false) {
@@ -167,6 +178,7 @@ export class Capture {
         this._modifierTimer = 0;
         this._node = null;
         this._rule = null;
+        this._progress = null;
         this._state = 'idle';
         this._clearStepTimer();
         if (this._hardTimer)

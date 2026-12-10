@@ -4,7 +4,7 @@ set -euo pipefail
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 dist="$root/dist"
 package=gnome-shell-extension-anykeys
-revision=19
+revision=23
 
 metadata=$(python3 - "$root/extension/metadata.json" <<'PY'
 import json
@@ -46,7 +46,7 @@ install -m 0644 extension/metadata.json "$extensions/"
 install -m 0644 packaging/loader.js "$extensions/extension.js"
 payload="$stage/usr/share/anykeys/payload"
 install -d "$payload"
-install -m 0644 extension/*.js extension/default.json icon/default.png icon/active.png "$payload/"
+install -m 0644 extension/*.js extension/default.json extension/chatgpt.py extension/kitty-selection.py icon/default.png icon/active.png "$payload/"
 install -D -m 0755 packaging/migrate-user "$stage/usr/libexec/anykeys/migrate-user"
 install -Dm644 icon/default.png "$stage/usr/share/icons/hicolor/128x128/apps/anykeys.png"
 units="$stage/usr/lib/systemd/user"
@@ -68,7 +68,7 @@ Architecture: $arch
 Maintainer: itulinov <itulinov@users.noreply.github.com>
 Section: gnome
 Priority: optional
-Depends: gnome-shell (>= $shell_major), gnome-shell (<< $((shell_major + 1))), ${deps#shlibs:Depends=}, libwayland-client0, libegl1, libxkbcommon0, python3, libnotify-bin
+Depends: gnome-shell (>= $shell_major), gnome-shell (<< $((shell_major + 1))), ${deps#shlibs:Depends=}, libwayland-client0, libegl1, libxkbcommon0, libglib2.0-bin, python3, libnotify-bin
 Description: Configurable text snippets for GNOME Shell
  AnyKeys pastes text using physical key sequences and includes a settings editor.
 EOF

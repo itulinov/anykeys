@@ -8,7 +8,22 @@ use tempfile::NamedTempFile;
 use uuid::Uuid;
 
 pub const DEFAULT: &str = include_str!("../../../extension/default.json");
+pub const CHATGPT_SCRIPT: &str = include_str!("../../../extension/chatgpt.py");
 pub const MODS: [&str; 4] = ["Ctrl", "Shift", "Alt", "Super"];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleAction {
+    #[default]
+    Paste,
+    Chatgpt,
+}
+
+impl RuleAction {
+    fn is_paste(&self) -> bool {
+        *self == Self::Paste
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Rule {
@@ -17,6 +32,8 @@ pub struct Rule {
     pub sequence: Vec<String>,
     pub text: String,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "RuleAction::is_paste")]
+    pub action: RuleAction,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -28,6 +45,8 @@ pub struct Config {
     pub timeout_ms: u32,
     pub paste_overrides: BTreeMap<String, String>,
     pub rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chatgpt_script: Option<String>,
 }
 
 pub fn new_id() -> String {
@@ -55,6 +74,13 @@ pub fn validate(config: &Config) -> Result<(), String> {
     }
     if !(1..=10000).contains(&config.timeout_ms) {
         return Err("Интервал должен быть от 1 до 10000 мс".into());
+    }
+    if config
+        .chatgpt_script
+        .as_ref()
+        .is_some_and(|s| s.contains('\0'))
+    {
+        return Err("Нулевой символ в скрипте Python".into());
     }
     for (app, chord) in &config.paste_overrides {
         if app.trim().is_empty() || !matches!(chord.as_str(), "Ctrl+V" | "Ctrl+Shift+V") {

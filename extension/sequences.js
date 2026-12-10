@@ -25,6 +25,9 @@ export function compile(config) {
         !Array.isArray(config.rules))
         throw Error('Некорректная версия, редакция или поля конфигурации');
     accelerator(config.leader);
+    if (config.chatgpt_script !== undefined && config.chatgpt_script !== null &&
+        (typeof config.chatgpt_script !== 'string' || config.chatgpt_script.includes('\0')))
+        throw Error('Некорректный скрипт Python');
     const overrides = config.paste_overrides;
     if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides) ||
         Object.entries(overrides).some(([id, chord]) => !id.trim() ||
@@ -35,6 +38,7 @@ export function compile(config) {
     for (const rule of config.rules) {
         if (!rule || typeof rule.id !== 'string' || !rule.id.trim() || ids.has(rule.id) ||
             typeof rule.name !== 'string' || typeof rule.enabled !== 'boolean' ||
+            (rule.action !== undefined && !['paste', 'chatgpt'].includes(rule.action)) ||
             typeof rule.text !== 'string' || rule.text.includes('\0') ||
             !Array.isArray(rule.sequence) || rule.sequence.length < 1 || rule.sequence.length > 8 ||
             rule.sequence.some(key => !keys.has(key)))
