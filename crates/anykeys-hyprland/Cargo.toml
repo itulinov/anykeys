@@ -1,0 +1,9 @@
+[package]
+name = "anykeys-hyprland"
+version = "1.0.0"
+edition = "2021"
+
+[dependencies]
+anykeys-core = { path = "../anykeys-core" }
+serde_json = "1"
+tempfile = "3"
