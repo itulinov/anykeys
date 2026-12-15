@@ -13,6 +13,11 @@ import unittest
 import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
+PACKAGE_ROOT = os.getenv("ANYKEYS_TEST_ROOT")
+BINARY = (Path(PACKAGE_ROOT) / "usr/bin/anykeys-hyprland" if PACKAGE_ROOT else
+          Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")) / "debug/anykeys-hyprland")
+DEFAULT = (Path(PACKAGE_ROOT) / "usr/share/anykeys/default.json" if PACKAGE_ROOT else
+           ROOT / "extension/default.json")
 
 
 def word(value):
@@ -79,7 +84,7 @@ esac
         ctl.chmod(0o700)
         self.focus("editor", True)
         self.proc = subprocess.Popen(
-            [Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")) / "debug/anykeys-hyprland"], stdout=subprocess.PIPE,
+            [BINARY], stdout=subprocess.PIPE,
             env=dict(PATH=str(root), HOME=str(root), XDG_RUNTIME_DIR=str(root),
                      HYPRLAND_INSTANCE_SIGNATURE="test", WAYLAND_DISPLAY="wayland-test"))
         self.addCleanup(self.stop)
@@ -105,7 +110,7 @@ esac
         (self.root / "locked").write_text(json.dumps({"locked": locked}))
 
     def trigger(self, text):
-        config = json.loads((ROOT / "extension/default.json").read_text())
+        config = json.loads(DEFAULT.read_text())
         config["revision"] = str(uuid.uuid4())
         config["rules"][0]["text"] = text
         ticket = "anykeys:paste:" + str(uuid.uuid4())
@@ -161,6 +166,7 @@ esac
         self.trigger("blocked")
         self.matched()
         self.assertFalse(select.select([self.display, self.dispatch], [], [], 0)[0])
+        self.paste("org.gnome.TextEditor", "CTRL", "Привет из AnyKeys!")
         self.paste("org.gnome.TextEditor", "CTRL", "Пример\nдва")
         self.paste("com.mitchellh.ghostty", "CTRL SHIFT", "Новая версия")
         self.events.close()

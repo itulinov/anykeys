@@ -12,4 +12,7 @@ mkdir -p "$root/dist"
 cd "$work"
 export PKGDEST="$root/dist" PKGEXT='.pkg.tar.zst' BUILDDIR="$work"
 makepkg --force
-makepkg --packagelist
+package=$(makepkg --packagelist)
+cd "$root/dist"
+sha256sum -- "${package##*/}" > "${package##*/}.sha256"
+printf "%s\n" "$package"

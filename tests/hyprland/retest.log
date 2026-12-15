@@ -1,0 +1,205 @@
+590360a3e419d5115b0ac6a4b5224562ef65df36315586edbd04415a045081ce  dist/anykeys-1.0.0-1-x86_64.pkg.tar.zst
+hyprland 0.57.2-12.1
+foot 1.28.0-2
+TEST_HYPRLAND=1 bash tests/hyprland/package.sh dist/anykeys-1.0.0-1-x86_64.pkg.tar.zst
+anykeys-1.0.0-1-x86_64.pkg.tar.zst: OK
+Name            : anykeys
+Version         : 1.0.0-1
+Description     : Text snippets and keyboard sequences for Hyprland with a settings editor
+Architecture    : x86_64
+URL             : None
+Licenses        : None
+Groups          : None
+Provides        : None
+Depends On      : hyprland  systemd  glibc  gcc-libs  libglvnd  wayland  libxkbcommon  python  python-gobject  glib2  coreutils
+Optional Deps   : at-spi2-core: read selected text from accessible applications
+                  python-pip: install Playwright and its Firefox browser in the user environment
+                  kitty: capture terminal selections
+Conflicts With  : None
+Replaces        : None
+Compressed Size : 5.78 MiB
+Installed Size  : 12.07 MiB
+Packager        : Unknown Packager
+Build Date      : Tue Dec 15 21:09:49 2026
+Install Script  : No
+Validated By    : None
+Signatures      : None
+
+anykeys /usr/
+anykeys /usr/bin/
+anykeys /usr/bin/anykeys
+anykeys /usr/bin/anykeys-hyprland
+anykeys /usr/lib/
+anykeys /usr/lib/anykeys/
+anykeys /usr/lib/anykeys/anykeys.so
+anykeys /usr/lib/systemd/
+anykeys /usr/lib/systemd/user/
+anykeys /usr/lib/systemd/user/anykeys.service
+anykeys /usr/share/
+anykeys /usr/share/anykeys/
+anykeys /usr/share/anykeys/anykeys-autostart.desktop
+anykeys /usr/share/anykeys/anykeys-hyprland.conf
+anykeys /usr/share/anykeys/chatgpt.py
+anykeys /usr/share/anykeys/default.json
+anykeys /usr/share/anykeys/kitty-selection.py
+anykeys /usr/share/applications/
+anykeys /usr/share/applications/anykeys.desktop
+anykeys /usr/share/doc/
+anykeys /usr/share/doc/anykeys/
+anykeys /usr/share/doc/anykeys/README.md
+anykeys /usr/share/icons/
+anykeys /usr/share/icons/hicolor/
+anykeys /usr/share/icons/hicolor/128x128/
+anykeys /usr/share/icons/hicolor/128x128/apps/
+anykeys /usr/share/icons/hicolor/128x128/apps/anykeys.png
+loading packages...
+resolving dependencies...
+looking for conflicting packages...
+
+Packages (1) anykeys-1.0.0-1
+
+Total Installed Size:  12.07 MiB
+
+:: Proceed with installation? [Y/n] 
+checking keyring...
+checking package integrity...
+loading package files...
+checking for file conflicts...
+:: Processing package changes...
+installing anykeys...
+Optional dependencies for anykeys
+    at-spi2-core: read selected text from accessible applications [installed]
+    python-pip: install Playwright and its Firefox browser in the user environment
+    kitty: capture terminal selections
+anykeys: 27 total files, 0 altered files
+Installed files in /usr overlay OK
+bwrap: loopback: Failed to create NETLINK_ROUTE socket: Operation not permitted
+exit=1
+TEST_OVERLAY=1 bash tests/hyprland/package.sh dist/anykeys-1.0.0-1-x86_64.pkg.tar.zst
+anykeys-1.0.0-1-x86_64.pkg.tar.zst: OK
+Name            : anykeys
+Version         : 1.0.0-1
+Description     : Text snippets and keyboard sequences for Hyprland with a settings editor
+Architecture    : x86_64
+URL             : None
+Licenses        : None
+Groups          : None
+Provides        : None
+Depends On      : hyprland  systemd  glibc  gcc-libs  libglvnd  wayland  libxkbcommon  python  python-gobject  glib2  coreutils
+Optional Deps   : at-spi2-core: read selected text from accessible applications
+                  python-pip: install Playwright and its Firefox browser in the user environment
+                  kitty: capture terminal selections
+Conflicts With  : None
+Replaces        : None
+Compressed Size : 5.78 MiB
+Installed Size  : 12.07 MiB
+Packager        : Unknown Packager
+Build Date      : Tue Dec 15 21:09:49 2026
+Install Script  : No
+Validated By    : None
+Signatures      : None
+
+anykeys /usr/
+anykeys /usr/bin/
+anykeys /usr/bin/anykeys
+anykeys /usr/bin/anykeys-hyprland
+anykeys /usr/lib/
+anykeys /usr/lib/anykeys/
+anykeys /usr/lib/anykeys/anykeys.so
+anykeys /usr/lib/systemd/
+anykeys /usr/lib/systemd/user/
+anykeys /usr/lib/systemd/user/anykeys.service
+anykeys /usr/share/
+anykeys /usr/share/anykeys/
+anykeys /usr/share/anykeys/anykeys-autostart.desktop
+anykeys /usr/share/anykeys/anykeys-hyprland.conf
+anykeys /usr/share/anykeys/chatgpt.py
+anykeys /usr/share/anykeys/default.json
+anykeys /usr/share/anykeys/kitty-selection.py
+anykeys /usr/share/applications/
+anykeys /usr/share/applications/anykeys.desktop
+anykeys /usr/share/doc/
+anykeys /usr/share/doc/anykeys/
+anykeys /usr/share/doc/anykeys/README.md
+anykeys /usr/share/icons/
+anykeys /usr/share/icons/hicolor/
+anykeys /usr/share/icons/hicolor/128x128/
+anykeys /usr/share/icons/hicolor/128x128/apps/
+anykeys /usr/share/icons/hicolor/128x128/apps/anykeys.png
+loading packages...
+resolving dependencies...
+looking for conflicting packages...
+
+Packages (1) anykeys-1.0.0-1
+
+Total Installed Size:  12.07 MiB
+
+:: Proceed with installation? [Y/n] 
+checking keyring...
+checking package integrity...
+loading package files...
+checking for file conflicts...
+:: Processing package changes...
+installing anykeys...
+Optional dependencies for anykeys
+    at-spi2-core: read selected text from accessible applications [installed]
+    python-pip: install Playwright and its Firefox browser in the user environment
+    kitty: capture terminal selections
+anykeys: 27 total files, 0 altered files
+Installed files in /usr overlay OK
+checking dependencies...
+
+Packages (1) anykeys-1.0.0-1
+
+Total Removed Size:  12.07 MiB
+
+:: Do you want to remove these packages? [Y/n] 
+:: Processing package changes...
+removing anykeys...
+loading packages...
+resolving dependencies...
+looking for conflicting packages...
+
+Packages (1) anykeys-0.0.0-1
+
+Total Installed Size:  12.07 MiB
+
+:: Proceed with installation? [Y/n] 
+checking keyring...
+checking package integrity...
+loading package files...
+checking for file conflicts...
+:: Processing package changes...
+installing anykeys...
+Optional dependencies for anykeys
+    at-spi2-core: read selected text from accessible applications [installed]
+    python-pip: install Playwright and its Firefox browser in the user environment
+    kitty: capture terminal selections
+loading packages...
+resolving dependencies...
+looking for conflicting packages...
+
+Packages (1) anykeys-1.0.0-1
+
+Total Installed Size:  12.07 MiB
+Net Upgrade Size:       0.00 MiB
+
+:: Proceed with installation? [Y/n] 
+checking keyring...
+checking package integrity...
+loading package files...
+checking for file conflicts...
+:: Processing package changes...
+upgrading anykeys...
+anykeys: 27 total files, 0 altered files
+checking dependencies...
+
+Packages (1) anykeys-1.0.0-1
+
+Total Removed Size:  12.07 MiB
+
+:: Do you want to remove these packages? [Y/n] 
+:: Processing package changes...
+removing anykeys...
+Package upgrade and removal OK
+exit=0
