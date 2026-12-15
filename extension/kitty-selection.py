@@ -1,14 +1,70 @@
 #!/usr/bin/env python3
-"""Read Kitty's active text selection through its private Unix control socket."""
+"""Read the focused selection via Kitty or AT-SPI."""
 
 import json
 import os
 import socket
 import struct
+import subprocess
 import sys
 
 
+def focused_selection(pid):
+    """Only query the focused text control in the active application window."""
+    import gi
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+
+    def children(node):
+        for index in range(node.get_child_count()):
+            child = node.get_child_at_index(index)
+            if child is not None:
+                yield child
+
+    state = Atspi.StateType
+    for app in children(Atspi.get_desktop(0)):
+        if app.get_process_id() != pid:
+            continue
+        for window in children(app):
+            if not window.get_state_set().contains(state.ACTIVE):
+                continue
+            stack = [window]
+            while stack:
+                node = stack.pop()
+                if node.get_state_set().contains(state.FOCUSED) and node.is_text():
+                    if node.get_role() == Atspi.Role.PASSWORD_TEXT or not Atspi.Text.get_n_selections(node):
+                        return ""
+                    region = Atspi.Text.get_selection(node, 0)
+                    if region and region.end_offset > region.start_offset >= 0:
+                        return Atspi.Text.get_text(node, region.start_offset, region.end_offset)
+                    return ""
+                stack.extend(children(node))
+    return ""
+
+
+def window_focused(address, pid):
+    def query(name):
+        return json.loads(subprocess.check_output(["hyprctl", "-j", name]))
+
+    window = query("activewindow")
+    return (window.get("address") == address and window.get("pid") == pid
+            and query("locked").get("locked") is False)
+
+
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--atspi":
+        address, pid = sys.argv[2], int(sys.argv[3])
+        if not window_focused(address, pid):
+            return 0
+        # Even a fresh clipboard offer from the focused terminal can be an
+        # OSC 52 write. Only the focused control can attest to its selection.
+        try:
+            text = focused_selection(pid)
+        except (ImportError, ValueError, AttributeError):
+            return 0
+        if text and window_focused(address, pid):
+            sys.stdout.write(text)
+        return 0
     if len(sys.argv) != 2 or not sys.argv[1].isdigit():
         return 2
     pid = int(sys.argv[1])

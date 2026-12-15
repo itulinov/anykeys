@@ -137,6 +137,57 @@ pub fn paste_socket(pid: u32) -> Option<std::path::PathBuf> {
     )
 }
 
+// Each adapter has its own open file description. Its byte-range lock
+// disappears automatically when the adapter is replaced or unloaded.
+struct Applied {
+    file: fs::File,
+    offset: libc::off_t,
+}
+
+impl Applied {
+    fn open(path: &Path, config: &Config) -> io::Result<Self> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        config.revision.hash(&mut hash);
+        config.chatgpt_script.hash(&mut hash);
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)?;
+        Ok(Self {
+            file,
+            offset: (hash.finish() >> 1) as libc::off_t,
+        })
+    }
+
+    fn lock(&self, command: libc::c_int) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
+        // SAFETY: zero initializes padding and l_pid as required for OFD locks.
+        let mut range: libc::flock = unsafe { std::mem::zeroed() };
+        range.l_type = libc::F_WRLCK as _;
+        range.l_whence = libc::SEEK_SET as _;
+        range.l_start = self.offset;
+        range.l_len = 1;
+        // SAFETY: both OFD commands take a live, writable flock pointer.
+        if unsafe { libc::fcntl(self.file.as_raw_fd(), command, &mut range) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(range.l_type == libc::F_WRLCK as i16)
+    }
+}
+
+fn applied(pid: u32, config: &Config) -> io::Result<Applied> {
+    let path = paste_socket(pid)
+        .ok_or(io::ErrorKind::NotFound)?
+        .with_extension("applied");
+    Applied::open(&path, config)
+}
+
+pub fn is_applied(pid: u32, config: &Config) -> io::Result<bool> {
+    applied(pid, config)?.lock(libc::F_OFD_GETLK)
+}
+
 pub const INTERNAL: &str = "anykeys:";
 pub const TICKET: &str = "anykeys:paste:";
 pub const ESCAPE: &str = "anykeys:id:";
@@ -369,6 +420,8 @@ mod bridge {
     #[derive(Default)]
     struct Recognizer {
         inner: sequence::Recognizer,
+        marker: Option<Applied>,
+        active: bool,
         channel: Option<SendPacket>,
         file: Option<std::sync::Arc<fs::File>>,
         packets: HashMap<String, Span>,
@@ -387,6 +440,21 @@ mod bridge {
     }
 
     impl Recognizer {
+        // apply() also runs for speculative adapters. Only the installed
+        // adapter receives keyboard ticks or focus/pointer cancellations.
+        fn mark_active(&mut self) {
+            if !self.active {
+                if let Some(marker) = &self.marker {
+                    self.active = marker.lock(libc::F_OFD_SETLK).is_ok();
+                }
+            }
+        }
+
+        fn expire(&mut self, now: Instant) {
+            self.mark_active();
+            self.inner.expire(now);
+        }
+
         fn at(&mut self, event: Input<'_>, now: Instant) -> Decision {
             let rule = match self.inner.at(event, now) {
                 super::Decision::Execute(rule) => rule,
@@ -459,15 +527,20 @@ mod bridge {
 
             // Serialize off the input path, including overrides from this adapter.
             let mut single = config;
-            single.chatgpt_script = None;
+            let script = single.chatgpt_script.take();
             let rules = std::mem::take(&mut single.rules);
             use std::io::Write;
             let mut file = None;
             let mut offset = 0;
             for (rule, wire) in rules.into_iter().zip(&inner.rules) {
-                if !rule.enabled || rule.action != anykeys_core::RuleAction::Paste {
+                if !rule.enabled {
                     continue;
                 }
+                // Bind Python code to the same accepted revision as the shortcut.
+                single.chatgpt_script = match rule.action {
+                    anykeys_core::RuleAction::Chatgpt => script.clone(),
+                    anykeys_core::RuleAction::Paste => None,
+                };
                 single.rules = vec![rule];
                 if file.is_none() {
                     file = Some(snapshot().map_err(|e| e.to_string())?);
@@ -481,7 +554,10 @@ mod bridge {
                 packets.insert(wire.id.clone(), (offset, len));
                 offset += len;
             }
+            let marker = applied(std::process::id(), &inner).ok();
             self.inner.apply(inner)?;
+            self.active = false;
+            self.marker = marker;
             self.channel = channel;
             self.file = file.map(std::sync::Arc::new);
             self.packets = packets;
@@ -489,8 +565,35 @@ mod bridge {
         }
 
         fn handle(&mut self, event: Input<'_>) -> super::Decision<'_> {
+            self.mark_active();
             self.inner.handle(event)
         }
+    }
+
+    #[test]
+    fn speculative_adapter_cannot_authorize_firefox() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("applied");
+        let check = |cfg: &Config| Applied::open(&path, cfg).unwrap().lock(libc::F_OFD_GETLK);
+        let mut cfg = parse(anykeys_core::DEFAULT.as_bytes()).unwrap();
+        cfg.revision = anykeys_core::new_id();
+        let mut current = Recognizer::default();
+        current.apply(cfg.clone()).unwrap();
+        current.marker = Some(Applied::open(&path, &cfg).unwrap());
+        current.expire(Instant::now());
+        let mut next = Recognizer::default();
+        let mut edited = cfg.clone();
+        edited.chatgpt_script = Some("edited".into());
+        next.apply(edited.clone()).unwrap();
+        next.marker = Some(Applied::open(&path, &edited).unwrap());
+        assert!(check(&cfg).unwrap());
+        assert!(!check(&edited).unwrap());
+        drop(current);
+        next.handle(Input::Cancel);
+        assert!(!check(&cfg).unwrap());
+        assert!(check(&edited).unwrap());
+        drop(next);
+        assert!(!check(&edited).unwrap());
     }
 
     #[test]
@@ -547,6 +650,45 @@ mod bridge {
     }
 
     #[test]
+    fn chat_ticket_keeps_applied_script_across_failed_and_successful_reloads() {
+        let (sender, receiver) = UnixDatagram::pair().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let mut active = Recognizer::default();
+        let mut cfg = parse(anykeys_core::DEFAULT.as_bytes()).unwrap();
+        cfg.rules[0].action = anykeys_core::RuleAction::Chatgpt;
+        cfg.chatgpt_script = Some("accepted".into());
+        active.apply(cfg.clone()).unwrap();
+        cfg.chatgpt_script = Some("edited".into());
+        let mut invalid = cfg.clone();
+        invalid.rules[0].sequence.clear();
+        assert!(active.apply(invalid).is_err());
+        active.channel = Some(Arc::new(move |id, file, span| {
+            transport::send(&sender, id, &file, span)
+        }));
+        use Input::*;
+        let now = Instant::now();
+        for event in [
+            Leader,
+            Release("KEY_LEADER"),
+            Press("KEY_W"),
+            Release("KEY_W"),
+            Press("KEY_M"),
+        ] {
+            active.at(event, now);
+        }
+        let Decision::Execute(ticket) = active.at(Release("KEY_M"), now) else {
+            panic!()
+        };
+        let expected = ticket.id.to_string();
+        active.apply(cfg).unwrap();
+        let (key, file) = receive(&receiver).unwrap();
+        assert_eq!(key, expected);
+        let received = read_snapshot(&file).unwrap();
+        assert!(received.rules[0].action == anykeys_core::RuleAction::Chatgpt);
+        assert_eq!(received.chatgpt_script.as_deref(), Some("accepted"));
+    }
+
+    #[test]
     fn ticket_carries_only_the_selected_adapters_rule() {
         let (sender, receiver) = UnixDatagram::pair().unwrap();
         receiver.set_nonblocking(true).unwrap();
@@ -556,6 +698,8 @@ mod bridge {
         cfg.paste_overrides.insert("kitty".into(), "Ctrl+V".into());
         let mut first = cfg.rules[0].clone();
         first.id = "first".into();
+        first.action = anykeys_core::RuleAction::Chatgpt;
+        cfg.chatgpt_script = Some("custom".into());
         first.sequence = vec!["KEY_A".into()];
         first.text = "other".into();
         cfg.rules.insert(0, first);
@@ -605,6 +749,7 @@ mod bridge {
         assert_eq!(read_snapshot(&file).unwrap().rules[0].id, "example");
         let received = read_snapshot(&file).unwrap();
         assert_eq!(received.rules[0].text, "Первая\nВторая\n".repeat(100_000));
+        assert!(received.chatgpt_script.is_none());
         assert_eq!(received.paste_overrides["kitty"], "Ctrl+V");
     }
 }

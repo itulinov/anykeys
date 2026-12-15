@@ -1,3 +1,4 @@
+mod chatgpt;
 #[cfg(test)]
 use anykeys_core::parse;
 use anykeys_core::{Config, RuleAction};
@@ -13,6 +14,10 @@ use std::{
         unix::net::{UnixDatagram, UnixStream},
     },
     path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -73,11 +78,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let channel = UnixDatagram::bind(&path)?;
     channel.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
 
+    let chat = chatgpt::Actions::start(peer.pid as u32)
+        .map_err(|e| eprintln!("AnyKeys: {e}"))
+        .ok();
+    if let Some(actions) = &chat {
+        if let Err(e) = actions.listen() {
+            eprintln!("AnyKeys: {e}");
+        }
+    }
     let result = forward(
         BufReader::new(stream),
         io::stdout(),
         initial,
-        handler(channel),
+        handler(channel, chat),
     );
     let _ = std::fs::remove_file(path);
     result.map_err(Into::into)
@@ -95,15 +108,17 @@ fn initial_focus(
     }
 }
 
-fn handler(channel: UnixDatagram) -> impl FnMut(&str, Option<&str>) -> io::Result<String> {
+fn handler(
+    channel: UnixDatagram,
+    chat: Option<chatgpt::Actions>,
+) -> impl FnMut(&str, Option<&str>, Arc<AtomicBool>) -> io::Result<String> {
     let mut pending = std::collections::HashMap::new();
     let mut paste = WaylandPaste::default();
-    move |ticket, address| {
-        if let Some(id) = ticket.strip_prefix(ESCAPE) {
-            return Ok(id.to_owned());
-        }
+    move |ticket, address, cancelled| {
         if !ticket.starts_with(TICKET) {
-            return Ok(ticket.to_owned());
+            let id = ticket.strip_prefix(ESCAPE).unwrap_or(ticket);
+            // A bare ID cannot identify the script accepted by the plugin.
+            return Ok(id.to_owned());
         }
         // The datagram and Socket2 streams can arrive in different orders.
         // Retain unrelated snapshots briefly in case their event follows.
@@ -123,6 +138,13 @@ fn handler(channel: UnixDatagram) -> impl FnMut(&str, Option<&str>) -> io::Resul
         };
         let cfg = read_snapshot(&file)?;
         let rule = cfg.rules.first().ok_or(io::ErrorKind::InvalidData)?;
+        if rule.action == RuleAction::Chatgpt {
+            let id = rule.id.clone();
+            if let Some(actions) = &chat {
+                actions.trigger(cfg, &id, address, cancelled);
+            }
+            return Ok(id);
+        }
         if let Err(e) = execute(&cfg, &rule.id, |text| {
             let window = Window::active()?;
             if Some(window.address()) != address {
@@ -157,18 +179,22 @@ fn forward(
     reader: impl BufRead,
     mut out: impl io::Write,
     mut focus: Option<String>,
-    mut handle: impl FnMut(&str, Option<&str>) -> io::Result<String>,
+    mut handle: impl FnMut(&str, Option<&str>, Arc<AtomicBool>) -> io::Result<String>,
 ) -> io::Result<()> {
+    let mut cancelled = Arc::new(AtomicBool::new(false));
     for line in reader.lines() {
         let line = line?;
         if let Some(raw) = line.strip_prefix("activewindowv2>>") {
+            // Returning to the same address must never revive an earlier capture.
+            cancelled.store(true, Ordering::Release);
+            cancelled = Arc::new(AtomicBool::new(false));
             focus = u64::from_str_radix(raw.trim_start_matches("0x"), 16)
                 .ok()
                 .filter(|n| *n != 0)
                 .map(|n| format!("0x{n:x}"));
         } else if let Some(id) = line.strip_prefix("anykeys>>") {
             if let Ok(id) = serde_json::from_str::<String>(id) {
-                let id = match handle(&id, focus.as_deref()) {
+                let id = match handle(&id, focus.as_deref(), cancelled.clone()) {
                     Ok(id) => id,
                     Err(err) => {
                         eprintln!("AnyKeys: {err}");
@@ -186,7 +212,7 @@ fn forward(
 fn only_forward_valid_rule_ids() {
     let events = b"workspace>>2\nanykeys>>invalid\nanykeys>>\"example\"\n";
     let mut out = Vec::new();
-    forward(&events[..], &mut out, None, |id, _| {
+    forward(&events[..], &mut out, None, |id, _, _| {
         assert_eq!(id, "example");
         Ok(id.into())
     })
@@ -200,7 +226,7 @@ fn continues_after_failed_paste_and_filters_rules() {
     cfg.rules[0].text = "Первая\nВторая\n".into();
     let events = b"anykeys>>\"unknown\"\nanykeys>>\"example\"\nanykeys>>\"example\"\n";
     let mut attempts = 0;
-    forward(&events[..], io::sink(), None, |id, _| {
+    forward(&events[..], io::sink(), None, |id, _, _| {
         execute(&cfg, id, |text| {
             attempts += 1;
             assert_eq!(text, "Первая\nВторая\n");
@@ -224,7 +250,7 @@ fn continues_after_failed_paste_and_filters_rules() {
 fn queued_focus_change_does_not_retarget_match() {
     let events = b"activewindowv2>>ab\nanykeys>>\"first\"\nactivewindowv2>>cd\nanykeys>>\"second\"\nactivewindowv2>>,\nanykeys>>\"third\"\n";
     let mut accepted = Vec::new();
-    forward(&events[..], io::sink(), None, |id, target| {
+    forward(&events[..], io::sink(), None, |id, target, _| {
         if target == Some("0xcd") {
             accepted.push(id.to_owned());
         }
@@ -239,12 +265,12 @@ fn user_ids_do_not_consume_tickets() {
     let (sender, receiver) = UnixDatagram::pair().unwrap();
     sender.send(b"queued").unwrap();
     receiver.set_nonblocking(true).unwrap();
-    let mut handle = handler(receiver.try_clone().unwrap());
+    let mut handle = handler(receiver.try_clone().unwrap(), None);
     let id = "paste/12345678-1234-1234-1234-123456789abc";
-    assert_eq!(handle(id, None).unwrap(), id);
+    assert_eq!(handle(id, None, Arc::default()).unwrap(), id);
     let reserved = format!("{TICKET}{}", anykeys_core::new_id());
     assert_eq!(
-        handle(&format!("{ESCAPE}{reserved}"), None).unwrap(),
+        handle(&format!("{ESCAPE}{reserved}"), None, Arc::default()).unwrap(),
         reserved
     );
     let mut buf = [0; 6];
@@ -257,7 +283,7 @@ fn retry_focus_before_accepting_tickets() {
     let mut samples = [Err(io::ErrorKind::TimedOut.into()), Ok(Some("0xab".into()))].into_iter();
     let focus = initial_focus(|| samples.next().unwrap(), || Ok(())).unwrap();
     let events = b"anykeys>>\"first\"\nactivewindowv2>>cd\nanykeys>>\"second\"\n";
-    forward(&events[..], io::sink(), focus, |id, target| {
+    forward(&events[..], io::sink(), focus, |id, target, _| {
         assert_eq!(target, Some(if id == "first" { "0xab" } else { "0xcd" }));
         Ok(id.into())
     })
