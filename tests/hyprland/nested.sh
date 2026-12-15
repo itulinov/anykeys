@@ -58,6 +58,14 @@ until hyprctl -j plugin list | jq -ce '.[] | select(.name=="anykeys")'; do
     sleep .1
 done
 echo 'Hyprland loaded the AnyKeys plugin'
+name=io.github.itulinov.AnyKeys
+timeout 5 gdbus wait --session "$name"
+gdbus introspect --session --dest "$name" --object-path /io/github/itulinov/AnyKeys |
+    grep -F 'OpenFirefox('
+owner=$(gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.NameHasOwner org.gnome.Shell)
+[[ $owner == '(false,)' ]]
+echo 'AnyKeys exports OpenFirefox without owning org.gnome.Shell'
 foot -e bash -c 'stty raw -echo && touch /tmp/ready && cat >/tmp/input' &
 terminal=$!
 until [[ -f ready ]] && hyprctl -j activewindow | jq -e '.class=="foot"'; do

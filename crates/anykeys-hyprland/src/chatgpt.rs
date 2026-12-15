@@ -253,7 +253,7 @@ def call(bus, sender, path, iface, method, params, invocation):
     print(json.dumps(params.unpack()[0]))
     invocation.return_value(GLib.Variant('(s)', ('',)))
 bus.register_object('/io/github/itulinov/AnyKeys', interface.interfaces[0], call)
-Gio.bus_own_name_on_connection(bus, 'org.gnome.Shell', Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
+Gio.bus_own_name_on_connection(bus, 'io.github.itulinov.AnyKeys', Gio.BusNameOwnerFlags.DO_NOT_QUEUE,
                                None, lambda *_: loop.quit())
 GLib.io_add_watch(0, GLib.IO_HUP, lambda *_: loop.quit())
 loop.run()

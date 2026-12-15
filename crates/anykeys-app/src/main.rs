@@ -404,6 +404,11 @@ impl Editor {
         self.chatgpt_error.clear();
         let (tx, rx) = mpsc::channel();
         let revision = self.cfg.revision.clone();
+        let destination = if self.hyprland {
+            "io.github.itulinov.AnyKeys"
+        } else {
+            "org.gnome.Shell"
+        };
         self.chatgpt_open = Some(rx);
         std::thread::spawn(move || {
             let result = Command::new("gdbus")
@@ -413,7 +418,7 @@ impl Editor {
                     "--timeout",
                     "4",
                     "--dest",
-                    "org.gnome.Shell",
+                    destination,
                     "--object-path",
                     "/io/github/itulinov/AnyKeys",
                     "--method",
@@ -423,7 +428,7 @@ impl Editor {
                 .output()
                 .ok()
                 .filter(|output| output.status.success())
-                .ok_or("Не удалось связаться с расширением AnyKeys.".into())
+                .ok_or("Не удалось связаться с AnyKeys.".into())
                 .and_then(|output| {
                     let output = String::from_utf8_lossy(&output.stdout);
                     match output
@@ -627,9 +632,6 @@ impl eframe::App for Editor {
                         (Tab::Combinations, "Комбинации"),
                         (Tab::Chatgpt, "ChatGPT"),
                     ] {
-                        if self.hyprland && tab == Tab::Chatgpt {
-                            continue;
-                        }
                         let fill = if self.tab == tab { ACCENT } else { SURFACE };
                         if ui.add(appearance::action(label, fill)).clicked() {
                             self.tab = tab;

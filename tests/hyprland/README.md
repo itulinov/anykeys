@@ -62,7 +62,7 @@ F8 → W → M даёт событие example в us и ru. В исходной 
 (нужны bubblewrap с поддержкой --ro-overlay, OverlayFS в пользовательском пространстве имён, dbus, foot, jq, gcc, wayland, libxkbcommon и Hyprland).
 
 ```sh
-TEST_HYPRLAND=1 bash tests/hyprland/package.sh dist/anykeys-1.0.0-1-x86_64.pkg.tar.zst
+TEST_HYPRLAND=1 bash tests/hyprland/package.sh dist/anykeys-1.0.0-2-x86_64.pkg.tar.zst
 ```
 
 После чистой установки nested.sh запускает вложенный Hyprland в bubblewrap
@@ -114,3 +114,12 @@ TEST_OVERLAY=1 bash tests/hyprland/package.sh dist/anykeys-1.0.0-1-x86_64.pkg.ta
 Тест сравнил событие `example` и текст «Привет из AnyKeys!» в foot с ожидаемыми
 значениями. Проверки обновления, удаления и сохранности настроек прошли.
 Команда с TEST_HYPRLAND=1 завершилась с кодом 0.
+
+## Проверка пакета 1.0.0-2, 15 декабря 2026
+
+[Журнал проверки](release-2.log) содержит SHA-256 архива и версию Hyprland.
+В отдельной сессии проверены зависимость `hyprland=0.57.2-12.1`, загрузка
+плагина, публикация метода OpenFirefox под именем `io.github.itulinov.AnyKeys`
+и отсутствие владельца имени `org.gnome.Shell`. Тест проверяет интерфейс
+D-Bus без запуска Firefox. Вставка по F8 → W → M, обновление с имитацией
+старой версии и удаление с сохранением настроек прошли успешно.

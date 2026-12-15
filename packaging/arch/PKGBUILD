@@ -1,9 +1,9 @@
 pkgname=anykeys
 pkgver=1.0.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Text snippets and keyboard sequences for Hyprland with a settings editor'
 arch=('x86_64')
-depends=('hyprland' 'systemd' 'glibc' 'gcc-libs' 'libglvnd' 'wayland' 'libxkbcommon'
+depends=('hyprland=0.57.2-12.1' 'systemd' 'glibc' 'gcc-libs' 'libglvnd' 'wayland' 'libxkbcommon'
          'python' 'python-gobject' 'glib2' 'coreutils')
 makedepends=('rust' 'pkgconf')
 optdepends=('at-spi2-core: read selected text from accessible applications'
