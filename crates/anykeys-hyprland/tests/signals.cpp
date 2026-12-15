@@ -77,10 +77,16 @@ int main() {
         tap(KEY_ESC);
         tap(KEY_W, false);
         tap(KEY_F8);
+        tap(KEY_W);
         locked = true;
         lock.emit();
         tap(KEY_F8, false);
+        tap(KEY_W, false);
+        tap(KEY_M, false);
         locked = false;
+        lock.emit();
+        tap(KEY_M, false);
+        assert(matches == 4);
         tap(KEY_W, false);
         tap(KEY_F8);
         Event::SCallbackInfo press, release;
