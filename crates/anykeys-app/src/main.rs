@@ -26,6 +26,7 @@ struct Editor {
     recording: Option<Vec<String>>,
     overrides: String,
     message: String,
+    hyprland: bool,
     extension_active: Option<bool>,
     check: Option<Receiver<Option<bool>>>,
     last_check: f64,
@@ -38,6 +39,42 @@ fn xdg(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+}
+
+fn is_hyprland() -> bool {
+    std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|id| !id.is_empty())
+        || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|desktop| {
+            desktop
+                .split(':')
+                .any(|name| name.eq_ignore_ascii_case("Hyprland"))
+        })
+}
+
+fn helper_online() -> Option<bool> {
+    let runtime = xdg("XDG_RUNTIME_DIR")?;
+    let instance = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let lock =
+        std::fs::read_to_string(runtime.join("hypr").join(instance).join("hyprland.lock")).ok()?;
+    let pid = lock.lines().next()?.trim().parse::<u32>().ok()?;
+    listener_online(&runtime.join(format!("anykeys-{pid}.sock")))
+}
+
+fn listener_online(path: &std::path::Path) -> Option<bool> {
+    // The helper names its socket after the compositor PID. A stale file
+    // can survive a crash, so check the listener without sending a ticket.
+    let socket = std::os::unix::net::UnixDatagram::unbound().ok()?;
+    match socket.connect(path) {
+        Ok(()) => Some(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
+    }
 }
 
 impl Editor {
@@ -57,6 +94,7 @@ impl Editor {
             recording: None,
             overrides: String::new(),
             message: String::new(),
+            hyprland: is_hyprland(),
             extension_active: None,
             check: None,
             last_check: -10.0,
@@ -124,6 +162,15 @@ impl Editor {
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
+        if self.hyprland {
+            ui.label(match helper_online() {
+                Some(true) => "anykeys-hyprland работает",
+                Some(false) => "anykeys-hyprland не запущен",
+                None => "Статус anykeys-hyprland недоступен",
+            });
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+            return;
+        }
         let now = ui.input(|i| i.time);
         if let Some(rx) = &self.check {
             if let Ok(value) = rx.try_recv() {
@@ -580,6 +627,9 @@ impl eframe::App for Editor {
                         (Tab::Combinations, "Комбинации"),
                         (Tab::Chatgpt, "ChatGPT"),
                     ] {
+                        if self.hyprland && tab == Tab::Chatgpt {
+                            continue;
+                        }
                         let fill = if self.tab == tab { ACCENT } else { SURFACE };
                         if ui.add(appearance::action(label, fill)).clicked() {
                             self.tab = tab;
@@ -606,7 +656,11 @@ impl eframe::App for Editor {
                         )
                         .clicked()
                     {
-                        self.message = self.save().err().unwrap_or_default();
+                        self.message = match self.save() {
+                            Ok(()) if self.hyprland => "Настройки сохранены".into(),
+                            Ok(()) => String::new(),
+                            Err(error) => error,
+                        };
                     }
                     if ui
                         .add(appearance::action("Загрузить с диска", SURFACE))
@@ -662,6 +716,7 @@ impl eframe::App for Editor {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     match (args.next(), args.next()) {
+        (None, None) if is_hyprland() => {}
         (None, None) => {
             if let Some(runtime) = xdg("XDG_RUNTIME_DIR") {
                 match std::fs::remove_file(runtime.join("anykeys/stopped")) {
@@ -706,4 +761,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
     Ok(())
+}
+
+#[test]
+#[ignore = "requires permission to bind a Unix datagram socket"]
+fn distinguishes_running_helper_from_stale_socket() {
+    let path = std::env::temp_dir().join(format!("anykeys-test-{}.sock", std::process::id()));
+    let listener = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    assert_eq!(listener_online(&path), Some(true));
+    drop(listener);
+    assert_eq!(listener_online(&path), Some(false));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(listener_online(&path), Some(false));
 }
