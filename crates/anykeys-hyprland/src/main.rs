@@ -13,7 +13,8 @@ use std::{
         fd::AsRawFd,
         unix::net::{UnixDatagram, UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -21,17 +22,51 @@ use std::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dir = env::current_exe()?.parent().unwrap().to_owned();
-    let plugin = dir.join("anykeys.so");
-    if env::args().nth(1).as_deref() == Some("--binding") {
-        println!(
-            "hl.on(\"hyprland.start\", function() hl.exec_cmd({}) end)",
-            serde_json::to_string(&format!(
-                "hyprctl plugin load '{}'",
-                plugin.display().to_string().replace('\'', "'\\''")
-            ))?
-        );
-        return Ok(());
+    let exe = env::current_exe()?;
+    match env::args().nth(1).as_deref() {
+        Some("--binding") => {
+            let cmd = format!(
+                "'{}' --start",
+                exe.display().to_string().replace('\'', "'\\''")
+            );
+            println!(
+                "hl.on(\"hyprland.start\", function() hl.exec_cmd({}) end)",
+                serde_json::to_string(&cmd)?
+            );
+            return Ok(());
+        }
+        Some("--start") => {
+            if env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() {
+                return Ok(());
+            }
+            for key in ["HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY"] {
+                if env::var(key)?.is_empty() {
+                    return Err(format!("Missing {key}").into());
+                }
+            }
+            // An exec-once launcher may run before the user manager has the
+            // compositor environment. Import only the two session identifiers.
+            for args in [
+                &[
+                    "import-environment",
+                    "HYPRLAND_INSTANCE_SIGNATURE",
+                    "WAYLAND_DISPLAY",
+                ][..],
+                &["start", "anykeys.service"],
+            ] {
+                if !Command::new("systemctl")
+                    .arg("--user")
+                    .args(args)
+                    .status()?
+                    .success()
+                {
+                    return Err(format!("systemctl {} failed", args[0]).into());
+                }
+            }
+            return Ok(());
+        }
+        Some(arg) => return Err(format!("Unknown option: {arg}").into()),
+        None => {}
     }
     let socket = PathBuf::from(env::var("XDG_RUNTIME_DIR")?)
         .join("hypr")
@@ -55,7 +90,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let path = paste_socket(peer.pid as u32).ok_or("Нет XDG_RUNTIME_DIR")?;
     let lock = std::fs::File::create(path.with_extension("lock"))?;
-    lock.try_lock()?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(()),
+        Err(err) => return Err(err.into()),
+    }
     if path.exists() {
         std::fs::remove_file(&path)?;
     }
@@ -75,6 +114,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => Err(io::ErrorKind::ConnectionAborted.into()),
         }
     })?;
+    let sibling = exe.with_file_name("anykeys.so");
+    let plugin = if sibling.is_file() {
+        sibling.as_path()
+    } else {
+        Path::new("/usr/lib/anykeys/anykeys.so")
+    };
+    ensure_plugin(plugin, |args| Command::new("hyprctl").args(args).output())?;
     let channel = UnixDatagram::bind(&path)?;
     channel.set_read_timeout(Some(std::time::Duration::from_secs(3)))?;
 
@@ -94,6 +140,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let _ = std::fs::remove_file(path);
     result.map_err(Into::into)
+}
+
+fn ensure_plugin(
+    path: &Path,
+    mut run: impl FnMut(&[&str]) -> io::Result<std::process::Output>,
+) -> io::Result<()> {
+    // The plugin lives in the compositor and survives helper restarts.
+    for attempt in 0..=1 {
+        let list = run(&["-j", "plugin", "list"])?;
+        if !list.status.success() {
+            return Err(io::Error::other("hyprctl plugin list failed"));
+        }
+        let plugins: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout)?;
+        if plugins.iter().any(|p| p["name"] == "anykeys") {
+            return Ok(());
+        }
+        if attempt == 0 {
+            let load = run(&[
+                "plugin",
+                "load",
+                path.to_str().ok_or(io::ErrorKind::InvalidInput)?,
+            ])?;
+            if !load.status.success() {
+                return Err(io::Error::other(format!(
+                    "hyprctl: {} {}",
+                    String::from_utf8_lossy(&load.stderr),
+                    String::from_utf8_lossy(&load.stdout)
+                )));
+            }
+        }
+    }
+    Err(io::Error::other(format!(
+        "Failed to load {}",
+        path.display()
+    )))
 }
 
 fn initial_focus(
@@ -288,4 +369,30 @@ fn retry_focus_before_accepting_tickets() {
         Ok(id.into())
     })
     .unwrap();
+}
+
+#[test]
+fn plugin_loaded_once_across_restarts() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut loads = 0;
+    for _ in 0..2 {
+        ensure_plugin(Path::new("/test/anykeys.so"), |args| {
+            let response = match args {
+                ["-j", "plugin", "list"] if loads == 0 => r#"[{"name":"other"}]"#,
+                ["-j", "plugin", "list"] => r#"[{"name":"anykeys"}]"#,
+                ["plugin", "load", "/test/anykeys.so"] => {
+                    loads += 1;
+                    "ok"
+                }
+                _ => panic!("unexpected hyprctl args {args:?}"),
+            };
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: response.into(),
+                stderr: vec![],
+            })
+        })
+        .unwrap();
+    }
+    assert_eq!(loads, 1);
 }
