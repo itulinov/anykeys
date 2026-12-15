@@ -95,6 +95,7 @@ name = "anykeys-hyprland"
 version = "1.0.0"
 dependencies = [
  "anykeys-core",
+ "libc",
  "serde_json",
  "tempfile",
 ]

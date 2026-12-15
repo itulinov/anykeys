@@ -52,7 +52,20 @@ pub trait ConfigSource {
 
 impl ConfigSource for Path {
     fn load(&self) -> Result<Config, String> {
-        let data = fs::read(self).map_err(|e| format!("{}: {e}", self.display()))?;
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // A FIFO can replace the file between the path check and open.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(self)
+            .map_err(|e| format!("{}: {e}", self.display()))?;
+        if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err(format!("{}: нужен обычный файл", self.display()));
+        }
+        let mut data = Vec::new();
+        file.read_to_end(&mut data).map_err(|e| e.to_string())?;
         parse(&data)
     }
 }
@@ -109,3 +122,7 @@ mod tests {
         assert!(!read_status(&path).unwrap().online);
     }
 }
+
+mod sequence;
+pub use sequence::{physical, Recognizer};
+mod plugin;
