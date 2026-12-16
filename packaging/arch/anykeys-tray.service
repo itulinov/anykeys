@@ -1,0 +1,11 @@
+[Unit]
+Description=AnyKeys tray indicator for Hyprland
+PartOf=graphical-session.target
+ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Environment=XDG_CURRENT_DESKTOP=Hyprland
+ExecStart=/usr/bin/anykeys
+Restart=on-failure
+RestartSec=3

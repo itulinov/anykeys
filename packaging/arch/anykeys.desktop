@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=AnyKeys
+Comment=Edit text snippets and keyboard sequences
+Comment[ru]=Настроить текстовые фрагменты и последовательности клавиш
+Exec=/usr/bin/anykeys-hyprland --launch
+Icon=anykeys
+Terminal=false
+Categories=Settings;
+StartupWMClass=anykeys

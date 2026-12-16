@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "anykeys"
-version = "1.0.0"
+version = "1.1.2"
 dependencies = [
  "anykeys-core",
  "eframe",
@@ -84,12 +84,22 @@ dependencies = [
 
 [[package]]
 name = "anykeys-core"
-version = "1.0.0"
+version = "1.1.2"
 dependencies = [
  "serde",
  "serde_json",
  "tempfile",
  "uuid",
+]
+
+[[package]]
+name = "anykeys-hyprland"
+version = "1.1.2"
+dependencies = [
+ "anykeys-core",
+ "libc",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

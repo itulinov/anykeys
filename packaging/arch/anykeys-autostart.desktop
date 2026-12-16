@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=AnyKeys for Hyprland
+TryExec=/usr/bin/anykeys-hyprland
+Exec=/usr/bin/anykeys-hyprland --start
+Terminal=false

@@ -1,6 +1,6 @@
 [package]
 name = "anykeys-core"
-version = "1.0.0"
+version = "1.1.2"
 edition = "2021"
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,110 @@
+#!/usr/bin/python -I
+"""Retire known launchers in the current user's session. Never edit config."""
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+
+USR = Path(__file__).resolve().parents[2]
+
+# Pacman payloads from 1.0.1-1, 1.1.0-1 and 1.1.1-1, respectively.
+KNOWN = {
+    "anykeys": {
+        "3c0a7c5fcbe7ab449f1ecae3f846577a52670e6e00e07a8c5a16e13a41effbcd",
+        "b7c87d50f4866391fe65eb7a672f6d38bf2bbab6b2a102be999eea13c573c9a4",
+        "486708ada41649337329a3091af527f47cd43021d20463a45824c400c384c504",
+    },
+    "anykeys-hyprland": {
+        "7969a93353619cda602139ecb2c9e8c2405dfcb979cc5967d7de2cbde38373d3",
+        "c803bd066f0a03ade3a23048745f6eb950881aec6cc70977d75c1ba61f324655",
+        "94ebaebe318f7e7363c49d43957d2c478336fdcbfb059ae5e086e88cd01e40a7",
+    },
+}
+
+
+def xdg(name, default):
+    path = Path(os.getenv(name, ""))
+    return path if path.is_absolute() else Path.home() / default
+
+
+def legacy(path, bindir):
+    if path.name in KNOWN:
+        with path.open("rb") as stream:
+            if stream.read(4) != b"\x7fELF":
+                return False
+            stream.seek(0)
+            if hashlib.file_digest(stream, "sha256").hexdigest() in KNOWN[path.name]:
+                return True
+            # Locally built copies from install.sh have no stable build hash.
+            if path.stat().st_size > 64 * 1024 * 1024:
+                return False
+            stream.seek(0)
+            image = stream.read()
+            markers = ((b"crates/anykeys-app/src/main.rs", b"org.gnome.Shell", b"--settings")
+                       if path.name == "anykeys" else
+                       (b"--lua-sync", b"anykeys-paste.so", b"anykeys.service"))
+            return all(key in image for key in (*markers, b"io.github.itulinov.AnyKeys"))
+    if path.stat().st_size > 8192:
+        return False
+    text = path.read_bytes().decode("utf-8", "replace")
+    if path.name == "anykeys.service":
+        unit = (USR / "lib/systemd/user/anykeys.service").read_text()
+        before, _, after = unit.partition("ExecStart=/usr/bin/anykeys-hyprland")
+        if not (text.startswith(before) and text.endswith(after)):
+            return False
+        command = text[len(before):-len(after)]
+        return command in ("ExecStart=/usr/bin/anykeys-hyprland",
+                           f'ExecStart="{bindir}/anykeys-hyprland"',
+                           f'ExecStart={bindir}/anykeys-hyprland') or (
+            command.startswith('ExecStart="/') and '\n' not in command
+            and command.endswith('/target/release/anykeys-hyprland"'))
+    if path.parent.name == "autostart":
+        return text == """[Desktop Entry]
+Type=Application
+Name=AnyKeys for Hyprland
+TryExec=anykeys-hyprland
+Exec=anykeys-hyprland --start
+Terminal=false
+"""
+    template = (USR / "share/applications/anykeys.desktop").read_text()
+    old = template.replace("/usr/bin/anykeys-hyprland --launch", "anykeys --settings")
+    local = str(bindir / "anykeys")
+    for char in ('\\', '"', '$', chr(96)):
+        local = local.replace(char, '\\' + char)
+    local = local.replace('%', '%%')
+    installed = old.replace("anykeys --settings", f'"{local}"').replace(
+        "Categories=Settings;", "Categories=Utility;Settings;")
+    return text in (old, installed, installed.replace("Icon=anykeys\n", ""))
+
+
+def migrate():
+    bindir = Path.home() / ".local/bin"
+    config = xdg("XDG_CONFIG_HOME", ".config")
+    data = xdg("XDG_DATA_HOME", ".local/share")
+    unit = config / "systemd/user/anykeys.service"
+    for path in (bindir / "anykeys", bindir / "anykeys-hyprland",
+                 data / "applications/anykeys.desktop",
+                 config / "autostart/anykeys-autostart.desktop",
+                 config / "autostart/anykeys.desktop", unit):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or not legacy(path, bindir):
+            print(f"AnyKeys: оставлен неизвестный файл {path}", file=sys.stderr)
+            continue
+        backup = Path(tempfile.mkdtemp(prefix=".anykeys-backup-", dir=path.parent))
+        path.rename(backup / path.name)
+        print(f"AnyKeys: {path} → {backup}", file=sys.stderr)
+        if path == unit:
+            subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"], check=True)
+
+
+if __name__ == "__main__":
+    with (Path(os.environ["XDG_RUNTIME_DIR"]) / "anykeys-migration.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        migrate()

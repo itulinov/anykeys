@@ -166,7 +166,7 @@ pub fn parse(data: &[u8]) -> Result<Config, String> {
     Ok(conf)
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub struct Status {
     pub online: bool,
     pub active: Option<String>,

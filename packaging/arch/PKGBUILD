@@ -1,0 +1,47 @@
+pkgname=anykeys
+pkgver=1.1.2
+pkgrel=1
+pkgdesc='Text snippets and keyboard sequences for Hyprland with a settings editor'
+arch=('x86_64')
+depends=('hyprland=0.57.2-12.1' 'systemd' 'glibc' 'gcc-libs' 'libglvnd' 'wayland' 'libxkbcommon' 'lua'
+         'python' 'python-gobject' 'glib2' 'coreutils' 'gtk3' 'libayatana-appindicator' 'dbus' 'libx11' 'libxcursor' 'libxi' 'libxrandr')
+makedepends=('rust' 'pkgconf' 'gcc' 'imagemagick')
+optdepends=('at-spi2-core: read selected text from accessible applications'
+            'python-pip: install Playwright and its Firefox browser in the user environment'
+            'kitty: capture terminal selections')
+options=('!debug' '!lto')
+
+build() {
+    cd "$startdir"
+    export CARGO_TARGET_DIR="$srcdir/target"
+    export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/usr/src/anykeys"
+    magick icon/default.png -resize 128x128 -strip PNG32:"$srcdir/anykeys.png"
+    cargo build --locked --release -p anykeys -p anykeys-hyprland
+
+    c++ $CXXFLAGS -std=c++23 -fPIC $(pkg-config --cflags hyprland lua) -shared \
+        crates/anykeys-hyprland/paste.cpp -o "$CARGO_TARGET_DIR/release/anykeys-paste.so"
+    # Hyprland resolves the plugin's compositor symbols at load time.
+    c++ $CXXFLAGS -std=c++23 -fPIC $(pkg-config --cflags hyprland) -shared \
+        crates/anykeys-hyprland/plugin.cpp "$CARGO_TARGET_DIR/release/libanykeys_hyprland.a" \
+        -Wl,--exclude-libs,ALL -o "$CARGO_TARGET_DIR/release/anykeys.so"
+}
+
+package() {
+    cd "$startdir"
+    local release="$srcdir/target/release"
+    install -Dm755 -t "$pkgdir/usr/bin" "$release"/{anykeys,anykeys-hyprland}
+    install -Dm755 "$release/anykeys-paste.so" "$pkgdir/usr/lib/anykeys/anykeys-paste.so"
+    install -Dm755 "$release/anykeys.so" "$pkgdir/usr/lib/anykeys/anykeys.so"
+    install -Dm644 crates/anykeys-hyprland/capture.lua "$pkgdir/usr/share/anykeys/capture.lua"
+    install -Dm644 "$srcdir/anykeys.png" "$pkgdir/usr/share/icons/hicolor/128x128/apps/anykeys.png"
+    install -Dm644 -t "$pkgdir/usr/share/applications" packaging/arch/anykeys.desktop
+    install -Dm644 -t "$pkgdir/usr/lib/systemd/user" packaging/arch/*.service
+    install -Dm755 packaging/arch/migrate-user "$pkgdir/usr/lib/anykeys/migrate-user"
+    install -Dm644 packaging/arch/anykeys-autostart.desktop "$pkgdir/etc/xdg/autostart/anykeys-autostart.desktop"
+    local wants="$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
+    install -d "$wants"
+    ln -s ../anykeys-start.service "$wants/"
+    install -Dm644 -t "$pkgdir/usr/share/anykeys" extension/{default.json,chatgpt.py,kitty-selection.py} \
+        packaging/arch/{anykeys-autostart.desktop,anykeys-hyprland.conf}
+    install -Dm644 -t "$pkgdir/usr/share/doc/anykeys" crates/anykeys-hyprland/README.md
+}

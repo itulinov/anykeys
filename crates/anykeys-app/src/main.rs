@@ -27,6 +27,7 @@ struct Editor {
     recording: Option<Vec<String>>,
     overrides: String,
     message: String,
+    hyprland: bool,
     extension_active: Option<bool>,
     check: Option<Receiver<Option<bool>>>,
     last_check: f64,
@@ -39,6 +40,50 @@ fn xdg(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Helper {
+    Native,
+    Lua,
+    Offline,
+}
+
+fn helper_status() -> Option<Helper> {
+    let runtime = xdg("XDG_RUNTIME_DIR")?;
+    let instance = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?;
+    let lock =
+        std::fs::read_to_string(runtime.join("hypr").join(instance).join("hyprland.lock")).ok()?;
+    let pid = lock.lines().next()?.trim().parse::<u32>().ok()?;
+    probe_helper(&runtime.join(format!("anykeys-{pid}.sock")))
+}
+
+fn probe_helper(path: &std::path::Path) -> Option<Helper> {
+    if listener_online(path)? {
+        Some(Helper::Native)
+    } else if listener_online(&path.with_extension("lua.sock"))? {
+        Some(Helper::Lua)
+    } else {
+        Some(Helper::Offline)
+    }
+}
+
+fn listener_online(path: &std::path::Path) -> Option<bool> {
+    // The helper names its socket after the compositor PID. A stale file
+    // can survive a crash, so check the listener without sending a ticket.
+    let socket = std::os::unix::net::UnixDatagram::unbound().ok()?;
+    match socket.connect(path) {
+        Ok(()) => Some(true),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
+    }
 }
 
 impl Editor {
@@ -58,6 +103,7 @@ impl Editor {
             recording: None,
             overrides: String::new(),
             message: String::new(),
+            hyprland: tray::is_hyprland(),
             extension_active: None,
             check: None,
             last_check: -10.0,
@@ -125,6 +171,16 @@ impl Editor {
     }
 
     fn status(&mut self, ui: &mut egui::Ui) {
+        if self.hyprland {
+            ui.label(match helper_status() {
+                Some(Helper::Lua) => "anykeys-hyprland работает (Lua)",
+                Some(Helper::Native) => "anykeys-hyprland работает",
+                Some(Helper::Offline) => "anykeys-hyprland не запущен",
+                None => "Статус anykeys-hyprland недоступен",
+            });
+            ui.ctx().request_repaint_after(Duration::from_secs(2));
+            return;
+        }
         let now = ui.input(|i| i.time);
         if let Some(rx) = &self.check {
             if let Ok(value) = rx.try_recv() {
@@ -358,6 +414,11 @@ impl Editor {
         self.chatgpt_error.clear();
         let (tx, rx) = mpsc::channel();
         let revision = self.cfg.revision.clone();
+        let destination = if self.hyprland {
+            "io.github.itulinov.AnyKeys"
+        } else {
+            "org.gnome.Shell"
+        };
         self.chatgpt_open = Some(rx);
         std::thread::spawn(move || {
             let result = Command::new("gdbus")
@@ -367,7 +428,7 @@ impl Editor {
                     "--timeout",
                     "4",
                     "--dest",
-                    "org.gnome.Shell",
+                    destination,
                     "--object-path",
                     "/io/github/itulinov/AnyKeys",
                     "--method",
@@ -377,7 +438,7 @@ impl Editor {
                 .output()
                 .ok()
                 .filter(|output| output.status.success())
-                .ok_or("Не удалось связаться с расширением AnyKeys.".into())
+                .ok_or("Не удалось связаться с AnyKeys.".into())
                 .and_then(|output| {
                     let output = String::from_utf8_lossy(&output.stdout);
                     match output
@@ -572,7 +633,7 @@ impl eframe::App for Editor {
                 egui::Frame::new()
                     .fill(BACKGROUND)
                     .inner_margin(egui::Margin::symmetric(14, 8))
-                    .stroke(egui::Stroke::new(1.0, BORDER)),
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -593,7 +654,7 @@ impl eframe::App for Editor {
                 egui::Frame::new()
                     .fill(BACKGROUND)
                     .inner_margin(egui::Margin::symmetric(14, 8))
-                    .stroke(egui::Stroke::new(1.0, BORDER)),
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
                 if !self.message.is_empty() {
@@ -607,7 +668,21 @@ impl eframe::App for Editor {
                         )
                         .clicked()
                     {
-                        self.message = self.save().err().unwrap_or_default();
+                        self.message = match self.save() {
+                            Ok(()) if self.hyprland => {
+                                let mode = helper_status();
+                                if mode == Some(Helper::Lua)
+                                    || (mode != Some(Helper::Native)
+                                        && self.dir.join("capture.lua").is_file())
+                                {
+                                    "Сохранено. Для применения в Lua выполните: anykeys-hyprland --lua-sync && hyprctl reload".into()
+                                } else {
+                                    "Настройки сохранены".into()
+                                }
+                            }
+                            Ok(()) => String::new(),
+                            Err(error) => error,
+                        };
                     }
                     if ui
                         .add(appearance::action("Загрузить с диска", SURFACE))
@@ -708,4 +783,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
     )?;
     Ok(())
+}
+
+#[test]
+#[ignore = "requires permission to bind a Unix datagram socket"]
+fn distinguishes_running_helper_from_stale_socket() {
+    let path = std::env::temp_dir().join(format!("anykeys-test-{}.sock", std::process::id()));
+    let listener = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    assert_eq!(probe_helper(&path), Some(Helper::Native));
+    drop(listener);
+    assert_eq!(probe_helper(&path), Some(Helper::Offline));
+    std::fs::remove_file(&path).unwrap();
+    let lua = path.with_extension("lua.sock");
+    let listener = std::os::unix::net::UnixDatagram::bind(&lua).unwrap();
+    assert_eq!(probe_helper(&path), Some(Helper::Lua));
+    drop(listener);
+    assert_eq!(probe_helper(&path), Some(Helper::Offline));
+    std::fs::remove_file(lua).unwrap();
 }

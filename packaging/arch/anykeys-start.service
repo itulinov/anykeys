@@ -1,0 +1,9 @@
+[Unit]
+Description=Start AnyKeys in the Hyprland session
+PartOf=graphical-session.target
+ConditionEnvironment=HYPRLAND_INSTANCE_SIGNATURE
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/anykeys-hyprland --start

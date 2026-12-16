@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/anykeys-core", "crates/anykeys-app"]
+members = ["crates/anykeys-core", "crates/anykeys-app", "crates/anykeys-hyprland"]
 resolver = "2"
 [profile.release]
 strip = true
