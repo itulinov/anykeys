@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 mod appearance;
+mod tray;
 use appearance::{ACCENT, BACKGROUND, BORDER, DANGER, MUTED, SURFACE};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -662,6 +663,7 @@ impl eframe::App for Editor {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     match (args.next(), args.next()) {
+        (None, None) if tray::is_hyprland() => return tray::run(),
         (None, None) => {
             if let Some(runtime) = xdg("XDG_RUNTIME_DIR") {
                 match std::fs::remove_file(runtime.join("anykeys/stopped")) {

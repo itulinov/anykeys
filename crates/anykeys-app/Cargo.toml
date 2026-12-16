@@ -5,3 +5,5 @@ edition = "2021"
 [dependencies]
 anykeys-core = { path = "../anykeys-core" }
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+libloading = "0.8.9"
+tempfile = "3.27"
