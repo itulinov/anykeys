@@ -2,11 +2,11 @@
 from functools import lru_cache
 import json
 import os
-import re
+import sys
 from pathlib import Path
 import shutil
 import subprocess as sp
-import tempfile
+from tray_recovery import isolated, process
 import time
 
 NAME = 'local.anykeys.Tray'
@@ -24,8 +24,8 @@ def wait_for(predicate, seconds=6):
     raise TimeoutError('Нет ответа: ' + predicate.__name__)
 
 
-def hypr(command):
-    return json.loads(sp.check_output(['hyprctl', '-j', command], timeout=4))
+def sway(command):
+    return json.loads(sp.check_output(['swaymsg','-s',os.environ['SWAYSOCK'],'-r','-t',command],timeout=4))
 
 
 def bars(monitors):
@@ -96,41 +96,7 @@ def icon_positions(before, after):
     return found
 
 
-def chevron(frame):
-    width, data = frame
-    for x in range(width-8,max(7,width-550),-1):
-        for y in range(9,20):
-            def bright(dx,dy):
-                i=3*((y+dy)*width+x+dx)
-                return sum(data[i:i+3])>310
-            if (bright(0,0) and all(bright(d,sign*d) for d in (2,4) for sign in (-1,1))
-                    and not any(bright(dx,dy) for dx,dy in
-                                [(4,0),(6,0),(-3,0),(0,4),(0,-4),(7,4),(7,-4)])):
-                return x+2,y
-
-
-def move(x,y):
-    command = f'hl.dsp.cursor.move({{ x = {int(x)}, y = {int(y)} }})'
-    sp.run(['hyprctl','dispatch',command],check=True,timeout=3,stdout=sp.DEVNULL)
-
-
-def hover(monitors, original):
-    layers = hypr('layers')
-    frames = bars(monitors)
-    for m in monitors:
-        name = m['name']
-        if name not in frames or not any(w['namespace']=='omarchy-bar' and w['y']==m['y']
-                for level in layers[name]['levels'].values() for w in level):
-            continue
-        point = chevron(frames[name])
-        if point:
-            target = dict(x=m['x']+point[0],y=m['y']+point[1])
-            original.update(start=hypr('cursorpos'),target=target)
-            move(**target)
-            return
-
-
-def probe(binary, results, tmp, pointer):
+def probe(binary, results, tmp):
     from gi.repository import Gio, GLib
     bus = Gio.bus_get_sync(Gio.BusType.SESSION,None)
     def call(name,path,interface,method,args=None):
@@ -144,10 +110,12 @@ def probe(binary, results, tmp, pointer):
         return call(name,path,'org.freedesktop.DBus.Properties','Get',GLib.Variant('(ss)',(interface,key)))
     def items(pid):
         entries = prop(WATCH,'/StatusNotifierWatcher',WATCH,'RegisteredStatusNotifierItems')
-        return [entry for entry in entries if daemon('GetConnectionUnixProcessID',entry.split('/')[0])==pid]
-    if owner() or not daemon('NameHasOwner',WATCH):
-        raise RuntimeError('Индикатор уже запущен или нет StatusNotifierWatcher')
-    monitors = hypr('monitors')
+        return [entry for entry in entries if daemon('NameHasOwner',entry.split('/')[0])
+                and daemon('GetConnectionUnixProcessID',entry.split('/')[0])==pid]
+    wait_for(lambda: daemon('NameHasOwner',WATCH))
+    if owner():
+        raise RuntimeError('Занята тестовая шина')
+    monitors = [dict(name=o['name'],scale=1,**o['rect']) for o in sway('get_outputs') if o['active']]
     env = dict(os.environ, HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_DATA_HOME=tmp,
                XDG_CACHE_HOME=tmp, XDG_STATE_HOME=tmp)
     def capture():
@@ -158,22 +126,19 @@ def probe(binary, results, tmp, pointer):
             results['capture_error']=str(error)
             return {}
     def editor():
-        for window in hypr('clients'):
-            pid = window['pid']
-            if window['mapped'] and Path(f'/proc/{pid}/exe').resolve()==binary:
+        nodes = [sway('get_tree')]
+        while nodes:
+            node = nodes.pop()
+            nodes.extend(node.get('nodes',[]) + node.get('floating_nodes',[]))
+            pid = node.get('pid')
+            if pid and node.get('visible') and Path(f'/proc/{pid}/exe').resolve()==binary:
                 if int(Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()[1])==proc.pid:
-                    return window['address']
+                    return node['id']
+
     def close(address):
-        if not re.fullmatch(r'0x[0-9a-fA-F]+',address) or editor()!=address:
-            return
-        command = 'hl.dsp.window.close({ window = "address:' + address + '" })'
-        sp.run(['hyprctl','dispatch',command],check=True,
-               timeout=4,stdout=sp.DEVNULL)
-    if shutil.which('grim'):
-        try:
-            hover(monitors,pointer)
-        except (KeyError,ValueError,OSError,sp.SubprocessError) as error:
-            results['hover_error']=str(error)
+        if isinstance(address,int) and editor()==address:
+            sp.run(['swaymsg','-s',os.environ['SWAYSOCK'],f'[con_id={address}] kill'],
+                   check=True,timeout=4,stdout=sp.DEVNULL)
     before = capture()
     for iteration in range(2):
         proc = sp.Popen([binary],env=env)
@@ -207,7 +172,7 @@ def probe(binary, results, tmp, pointer):
                     results['duplicate']=f'PID {proc.pid}, один SNI, значок на прежнем месте'
                 click('Настройки')
                 address = wait_for(editor,12)
-                results['settings']='Hyprland mapped '+address
+                results['settings']=f'Sway mapped {address}'
                 close(address)
                 wait_for(lambda: not editor())
                 if owner()!=proc.pid or items(proc.pid)!=entries:
@@ -237,18 +202,38 @@ def probe(binary, results, tmp, pointer):
                         proc.wait()
 
 
+def private_desktop(binary,results):
+    runtime=Path(os.environ['XDG_RUNTIME_DIR'])
+    config=runtime/'sway.conf'
+    config.write_text("""xwayland disable
+output * resolution 1024x768
+bar {
+    position top
+    height 28
+    tray_padding 3
+    workspace_buttons no
+    status_command -
+}
+""")
+    with process(['sway','-c',str(config)]) as compositor:
+        display=wait_for(lambda: next(runtime.glob('wayland-[0-9]'),None))
+        sock=wait_for(lambda: next(runtime.glob(f'sway-ipc.*.{compositor.pid}.sock'),None))
+        os.environ.update(WAYLAND_DISPLAY=display.name,SWAYSOCK=str(sock))
+        results['environment']='headless Sway + swaybar, private D-Bus'
+        probe(binary,results,str(runtime))
+
+
 if __name__=='__main__':
-    import sys
+    if len(sys.argv)==2:
+        sys.exit(isolated(sys.argv[1],__file__))
+    if sys.argv[2:]!=['--private'] or os.environ.get('WLR_BACKENDS')!='headless':
+        sys.exit('usage: tray_check.py PATH_TO_ANYKEYS')
     results={}
-    pointer={}
     try:
-        with tempfile.TemporaryDirectory() as tmp:
-            probe(Path(sys.argv[1]).resolve(),results,tmp,pointer)
+        private_desktop(Path(sys.argv[1]).resolve(),results)
     except AssertionError as error:
         results['failure']=str(error)
     except Exception as error:
         results['unavailable']=repr(error)
-    finally:
-        if pointer and hypr('cursorpos')==pointer['target']:
-            move(**pointer['start'])
     print(json.dumps(results,ensure_ascii=False))
+    sys.exit(1 if 'failure' in results else 2 if 'unavailable' in results else 0)

@@ -116,12 +116,12 @@ def check(binary):
             return {'watcher':[first,second]}
 
 
-def isolated(binary):
+def isolated(binary, script=__file__):
     with tempfile.TemporaryDirectory(prefix='anykeys-sni-') as tmp:
         env = dict(GIO_USE_VFS='local',TMPDIR=tmp,PATH=os.environ['PATH'],HOME=tmp,XDG_RUNTIME_DIR=tmp,XDG_CONFIG_HOME=tmp,
                    XDG_CURRENT_DESKTOP='Hyprland',GDK_BACKEND='wayland',WLR_BACKENDS='headless',
                    WLR_RENDERER='pixman',WLR_LIBINPUT_NO_DEVICES='1',NO_AT_BRIDGE='1',LANG='C.UTF-8')
-        return sp.call(['dbus-run-session','--',sys.executable,'-B',__file__,binary,'--private'],env=env)
+        return sp.call(['dbus-run-session','--',sys.executable,'-B',script,binary,'--private'],env=env)
 
 
 if __name__=='__main__':

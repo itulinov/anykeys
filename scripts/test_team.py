@@ -28,25 +28,6 @@ class ManualTests(unittest.TestCase):
         self.calls = []
         self.arch = 'PASS'
         self.report = team.MANUAL+'\nCHECK: test A'
-        original = subprocess.check_output
-
-        def session(cmd, **kwargs):
-            if cmd[0] != 'agtermctl':
-                return original(cmd, **kwargs)
-            return 'test'
-
-        def respond(path, data):
-            put(path, data)
-            if path.name.split('-')[0] in team.ROLES:
-                role = path.name.split('-')[0]
-                self.calls.append(role)
-                if role == 'DEVELOPER':
-                    self.edit()
-                put(path.with_suffix('.md'), {'TESTER': self.report, 'ARCHITECT': self.arch}.get(role, 'PASS'))
-
-        put = team.put
-        self.enterContext(patch.object(team.sp, 'check_output', session))
-        self.enterContext(patch.object(team, 'put', respond))
         self.worker = self.enterContext(patch.object(team, 'worker', self.coordinate))
         team.main('develop', 'test')
         self.run_dir = next(p for p in team.BASE.iterdir() if p.is_dir())
@@ -91,7 +72,10 @@ class ManualTests(unittest.TestCase):
 
     def coordinate(self, folder, role, mode, end, count):
         self.calls.append(role)
-        (folder/f'{role}-{count}.md').write_text('PASS')
+        if role=='DEVELOPER':
+            self.edit()
+        msg = {'TESTER': self.report, 'ARCHITECT': self.arch}.get(role, 'PASS')
+        (folder/f'{role}-{count}.md').write_text(msg)
 
     def resume(self, status=None):
         if status:
@@ -223,7 +207,7 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(self.calls[-2:],['TESTER','COORDINATOR'])
 
     def test_private_watcher_does_not_replace_visual_check(self):
-        with patch.dict(os.environ,HYPRLAND_INSTANCE_SIGNATURE=''), patch.object(
+        with patch.object(team,'desktop_instance',return_value={'tray':42}), patch.object(
                 team,'fingerprint',return_value='snapshot'), patch.object(team.sp,'run'), patch.object(
                 team.sp,'check_output',return_value='{"watcher":[1,2]}') as invoke:
             folder=self.run_dir/'gui-probe'
@@ -242,6 +226,50 @@ class ManualTests(unittest.TestCase):
                 team.main('develop','tray')
         self.assertEqual(self.calls.count('COORDINATOR'),1)
         self.assertEqual(self.calls.count('TESTER'),3)
+
+    def test_socket_requires_actual_execution(self):
+        name=team.SOCKET_TEST
+        ok=f'test {name} ... ok\ntest result: ok. 1 passed; 0 failed'
+        self.assertEqual(team.socket_verdict(0,ok),'PASS')
+        self.assertEqual(team.socket_verdict(0,'running 0 tests'),'UNAVAILABLE')
+        self.assertEqual(team.socket_verdict(1,'bwrap: Operation not permitted'),'UNAVAILABLE')
+        self.assertEqual(team.socket_verdict(101,f'test {name} ... FAILED\nassertion failed'),'FIX')
+
+    def test_socket_denied_never_becomes_pass(self):
+        self.resume('PASS')
+        self.report='PASS'
+        with patch.object(team,'socket_probe',return_value=('UNAVAILABLE','no sockets')):
+            team.main('develop','test socket')
+        uid=team.git('branch','--show-current').split('-')[-1]
+        state=team.pending_run(team.BASE/uid)
+        self.assertIn(team.SOCKET_TEST,state['checks'][0])
+        self.assertEqual(self.calls.count('COORDINATOR'),1)
+
+    def test_socket_defect_reaches_developer(self):
+        self.resume('PASS')
+        self.calls.clear()
+        def fail(folder,end):
+            (folder/'socket-test.log').write_text('assertion failed')
+            return 'FIX','socket failure'
+        with patch.object(team,'socket_probe',side_effect=fail):
+            with self.assertRaisesRegex(SystemExit,'Unresolved'):
+                team.main('develop','socket')
+        self.assertEqual(self.calls.count('DEVELOPER'),3)
+        self.assertNotIn('COORDINATOR',self.calls)
+
+    def test_retry_after_blocked_tester(self):
+        self.resume('PASS')
+        self.report='BLOCKED\nRequired command unavailable'
+        with self.assertRaisesRegex(SystemExit,'Blocked'):
+            team.main('develop','socket')
+        uid=team.git('branch','--show-current').split('-')[-1]
+        self.calls.clear()
+        self.report='PASS'
+        with patch.object(team,'socket_probe',return_value=('PASS','verified socket')):
+            team.main('retry',uid)
+        self.assertEqual(self.calls,['TESTER','COORDINATOR'])
+        answer=next((team.BASE/uid).glob('resume-*/TESTER-1.md'))
+        self.assertIn('verified socket',answer.read_text())
 
     def test_graphics_to_acceptance(self):
         self.resume('PASS')
@@ -264,9 +292,64 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(panel['rows']['TESTER']['status'],team.MANUAL)
         self.assertFalse(self.calls)
 
-    def test_no_display_keeps_all_checks(self):
-        with patch.dict(os.environ,HYPRLAND_INSTANCE_SIGNATURE=''):
-            remaining,evidence=team.gui_checks(self.run_dir,['tray.icon','other'],team.fingerprint())
+    def test_running_tray_is_detected_without_contact(self):
+        names = 'local.anykeys.Tray 123 anykeys\nio.github.itulinov.AnyKeys 234 python3\n'
+        with patch.dict(os.environ,DBUS_SESSION_BUS_ADDRESS='private'), patch.object(
+                team.sp,'check_output',return_value=names) as call:
+            detected=team.desktop_instance()
+        self.assertEqual(detected['tray'],123)
+        self.assertEqual(detected['integration'],234)
+        self.assertEqual(call.call_args.args[0][-1],'list')
+
+    def test_optional_only_reaches_coordinator(self):
+        self.resume('PASS')
+        self.report=team.MANUAL+'\nOPTIONAL: GNOME'
+        team.main('develop','optional')
+        folder=next(d for d in team.BASE.iterdir() if d.is_dir() and d!=self.run_dir)
+        self.assertEqual(self.calls[-2:],['TESTER','COORDINATOR'])
+        self.assertIn('SKIPPED GNOME',(folder/'acceptance.md').read_text())
+        self.assertIn('GNOME',(folder/'COORDINATOR-1').read_text())
+        self.assertFalse((folder/'manual.json').exists())
+
+    def test_required_dominates_optional(self):
+        self.resume('PASS')
+        self.report=team.MANUAL+'\nOPTIONAL: GNOME\nCHECK: config\nOPTIONAL: config'
+        team.main('develop','mixed')
+        folder=next(d for d in team.BASE.iterdir() if d.is_dir() and d!=self.run_dir)
+        state=team.pending_run(folder)
+        self.assertEqual(state['checks'],['config'])
+        self.assertEqual(state['optional_skipped'],['GNOME'])
+        self.run_dir=folder
+        self.resume('PASS')
+        self.assertIn('SKIPPED GNOME',(folder/'acceptance.md').read_text())
+
+    def test_optional_defect_cannot_pass(self):
+        self.resume('PASS')
+        self.report=team.MANUAL+'\nOPTIONAL: tray.icon'
+        with patch.object(team,'gui_checks',return_value=([],{'failure':'duplicate'})):
+            with self.assertRaisesRegex(SystemExit,'Unresolved'):
+                team.main('develop','test tray')
+        self.assertEqual(self.calls.count('COORDINATOR'),1)
+
+    def test_private_session_has_no_host_display(self):
+        from scripts import tray_recovery
+        with patch.dict(os.environ,WAYLAND_DISPLAY='live',DISPLAY='live',SWAYSOCK='live',
+                        DBUS_SESSION_BUS_ADDRESS='live',HYPRLAND_INSTANCE_SIGNATURE='live'), patch.object(
+                tray_recovery.sp,'call',return_value=0) as call:
+            tray_recovery.isolated('anykeys')
+        env=call.call_args.kwargs['env']
+        self.assertEqual(env['WLR_BACKENDS'],'headless')
+        self.assertNotIn('live',env.values())
+        self.assertEqual(call.call_args.args[0][0],'dbus-run-session')
+
+    def test_missing_isolation_keeps_checks(self):
+        with patch.dict(os.environ,HYPRLAND_INSTANCE_SIGNATURE=''), patch.object(
+                team,'desktop_instance',return_value={'tray':42}), patch.object(
+                team,'fingerprint',return_value='snapshot'), patch.object(team.sp,'run'), patch.object(
+                team.sp,'check_output',side_effect=FileNotFoundError('missing dbus-run-session')):
+            folder=self.run_dir/'gui-probe'
+            folder.mkdir()
+            remaining,evidence=team.gui_checks(folder,['tray.icon','other'],'snapshot')
         self.assertIn('unavailable',evidence)
         self.assertEqual(remaining,['tray.icon','other'])
 
@@ -278,6 +361,28 @@ class ManualTests(unittest.TestCase):
                 team.main('develop','test tray')
         self.assertEqual(self.calls.count('DEVELOPER'),3)
         self.assertEqual(self.calls.count('COORDINATOR'),1)
+
+    def test_unavailable_panel_does_not_restart_agents(self):
+        with patch.dict(os.environ,AGTERM_SOCKET='unavailable'), patch.object(
+                team,'new_session',side_effect=OSError('no socket')) as session:
+            team.main('audit','audit without panel')
+        session.assert_called_once()
+        self.assertEqual(session.call_args.args[1][0],'monitor')
+        self.assertEqual(self.calls,['REVIEWER','ARCHITECT','COORDINATOR','REVIEWER'])
+
+    def test_relay_without_sessions(self):
+        original = team.put
+        def respond(path,data):
+            original(path,data)
+            if path.suffix=='.ready':
+                original(path.with_suffix('.agent'),'PASS')
+            if path.name=='monitor.json' and 'reply-1.md' in data:
+                original(path.parent/'reply-1.md','response')
+        with patch.object(team,'put',respond), patch.object(team,'new_session') as session:
+            team.main('relay','external review')
+        session.assert_not_called()
+        self.assertFalse(self.calls)
+        self.assertTrue(next(team.BASE.glob('*/consensus.md')).is_file())
 
     def test_audit_panel(self):
         team.main('audit', 'test')
@@ -348,6 +453,46 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(team.git('status', '--porcelain', '-uall'), '?? scripts/team.py')
         self.assertNotEqual(base, team.git('rev-parse', 'main'))
 
+    def block_acceptance(self):
+        def blocked(folder, role, mode, end, count):
+            self.assertEqual(role, 'COORDINATOR')
+            (folder/f'{role}-{count}.md').write_text('BLOCKED\nmissing proof')
+        with patch.object(team,'worker',blocked), self.assertRaisesRegex(SystemExit,'Blocked'):
+            self.resume('PASS')
+
+    def test_accept_only(self):
+        self.block_acceptance()
+        team.control('accept',self.run_dir.name)
+        self.assertEqual(self.calls,['COORDINATOR'])
+        self.assertIn('measured',next(self.run_dir.glob('resume-*/evidence.md')).read_text())
+        self.assertTrue((self.run_dir/'acceptance.md').exists())
+
+    def test_accept_rejects_changes(self):
+        self.block_acceptance()
+        Path('changed').write_text('changed')
+        with self.assertRaisesRegex(SystemExit,'изменились'):
+            team.main('accept',self.run_dir.name)
+        self.assertFalse(self.calls)
+
+    def test_retry_coordinator_requires_menu_evidence(self):
+        with patch.object(team,'package_checks',return_value=list(team.lab.CASES)), \
+             patch.object(team.lab,'packages',return_value=(None,None,'digest')):
+            state_path = self.run_dir/'state.json'
+            state = json.loads(state_path.read_text())
+            state['report'] += '\ndigest'
+            state_path.write_text(json.dumps(state))
+            self.block_acceptance()
+            with patch.object(team.lab,'packages',return_value=(None,None,'changed')), self.assertRaisesRegex(SystemExit,'Пакет'):
+                team.main('accept',self.run_dir.name)
+            with patch.object(team,'gui_checks',return_value=(['omarchy.launch'],{})), \
+                 self.assertRaisesRegex(SystemExit,'меню'):
+                team.main('retry',self.run_dir.name)
+            self.assertFalse(self.calls)
+            with patch.object(team,'gui_checks',return_value=([],{'package':{'sha256':'digest'}})) as gui:
+                team.main('accept',self.run_dir.name)
+            self.assertEqual(set(gui.call_args.args[1]),{'omarchy.discovery','omarchy.icon','omarchy.launch'})
+            self.assertEqual(self.calls,['COORDINATOR'])
+
     def test_resume_merges_changes(self):
         self.edit = lambda: Path('feature').write_text('manual\n')
         self.resume('FIX')
@@ -363,6 +508,8 @@ class ManualTests(unittest.TestCase):
     def test_main_moves_during_acceptance(self):
         def coordinate(*args):
             self.coordinate(*args)
+            if args[1]!='COORDINATOR':
+                return
             new = team.git('-c', 'user.name=Test', '-c', 'user.email=test@example.org',
                            'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'other work')
             team.git('update-ref', 'refs/heads/main', new)
@@ -434,6 +581,71 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(self.calls,['REVIEWER','TESTER'])
 
 
+class LabTests(unittest.TestCase):
+    def setUp(self):
+        self.folder=Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.package=self.folder/'pkg'
+        self.package.write_bytes(b'pkg')
+        self.meta=(self.package,None,team.hashlib.sha256(b'pkg').hexdigest())
+
+    def test_isolated_data(self):
+        with tempfile.TemporaryDirectory() as work:
+            root=Path(work)
+            data=team.lab.generate(root)
+            directory=root/'home/test/.config/anykeys'
+            for name in ('config.json','last-good.json'):
+                self.assertEqual(json.loads((directory/name).read_text()),data)
+            self.assertNotEqual(data['revision'],json.loads(Path('extension/default.json').read_text())['revision'])
+
+    def test_both_modes_required_and_cleanup(self):
+        folders=[]
+        def execute(cmd,log,folder,timeout):
+            folders.append(cmd[2])
+            log.write_text('PASS hypr.launch native\nPASS hypr.paste native\nPASS hypr.paste lua\n')
+            return 0
+        with patch.object(team.lab,'execute',execute):
+            results,_=team.lab.profile('hypr',self.folder,self.meta)
+        self.assertEqual(results,{'hypr.paste':'lab-hypr.log'})
+        self.assertFalse(folders[0].exists())
+
+    def test_cleanup_after_failure(self):
+        folders=[]
+        def fail(cmd,log,folder,timeout):
+            folders.append(cmd[2])
+            log.write_text('PASS hypr.paste native\nPASS hypr.paste lua')
+            return 1
+        with patch.object(team.lab,'packages',return_value=self.meta), patch.object(team.lab,'execute',fail):
+            report=team.lab.run(self.folder,['hypr.paste'])
+        self.assertIn('failure',report)
+        self.assertNotIn('hypr.paste',report)
+        self.assertFalse(folders[0].exists())
+
+    def test_unavailable_stays_pending(self):
+        with patch.object(team,'fingerprint',return_value='clean'),patch.object(
+                team.lab,'packages',side_effect=FileNotFoundError('missing archive')):
+            pending,report=team.gui_checks(self.folder,['arch.install','other'],'clean')
+        self.assertEqual(pending,['arch.install','other'])
+        self.assertIn('arch_unavailable',report)
+
+    def test_os_checks_excluded_but_local_checks_kept(self):
+        with patch.object(team,'fingerprint',return_value='clean'):
+            pending,report=team.gui_checks(self.folder,['На Ubuntu проверить сборку DEB',
+                                                        'bash -n scripts/build-deb.sh'],'clean')
+        self.assertEqual(pending,['bash -n scripts/build-deb.sh'])
+        self.assertEqual(len(report['out_of_scope']),1)
+
+    def test_corrupt_package_is_rejected(self):
+        with patch.object(team.lab,'packages',side_effect=ValueError('bad checksum')):
+            report=team.lab.run(self.folder,['arch.install'])
+        self.assertEqual(report['failure'],'bad checksum')
+
+    def test_arch_profile_preserves_manual_checks(self):
+        with patch.object(team,'fingerprint',return_value='clean'),patch.object(
+                team.lab,'run',return_value={'arch.install':'log'}):
+            remaining,_=team.gui_checks(self.folder,['arch.install','arch.upgrade','other'],'clean')
+        self.assertEqual(remaining,['arch.upgrade','other'])
+
+
 class RecoveryTests(unittest.TestCase):
     def setUp(self):
         from unittest.mock import Mock
@@ -445,8 +657,11 @@ class RecoveryTests(unittest.TestCase):
     def run_agent(self, launch):
         def request(n):
             return self.folder/f'DEVELOPER-{n+1}'
-        return team.recover_agent(self.folder,'DEVELOPER','develop',team.time.time()+100,
-                                  self.panel,launch,request)
+        def worker(folder,role,mode,end,count):
+            launch(role,folder/f'{role}-{count}')
+        with patch.object(team,'worker',worker):
+            return team.recover_agent(self.folder,'DEVELOPER','develop',team.time.time()+100,
+                                      self.panel,request)
 
     def test_restart_once(self):
         def launch(role,p):
@@ -482,32 +697,36 @@ class RecoveryTests(unittest.TestCase):
             with self.assertRaises(BlockingIOError):
                 team.execute_agent(self.folder/'p',[],None,None,'',None,0)
 
-    def test_missing_session(self):
-        with patch.object(team,'session_alive',return_value=False), patch.object(
-                team.time,'time',side_effect=[0,10,10]):
-            with self.assertRaisesRegex(RuntimeError,'agterm=False'):
-                team.await_agent(self.folder/'p','abc',100,self.panel)
-
     def test_blocked_is_not_a_crash(self):
         def launch(role,p):
             p.with_suffix('.md').write_text('BLOCKED\nDecision')
         self.assertTrue(self.run_agent(launch)[1].startswith('BLOCKED'))
         team.time.sleep.assert_not_called()
 
-    def test_missing_pid_falls_back_to_local_codex(self):
+    def test_all_roles_start_directly(self):
         codex = self.folder/'codex'
         codex.write_text("""#!/bin/sh
-test "$5" = "-o" && test "$8" = "workspace-write" || exit 1
-printf PASS > "$6"
+test "$5" = "-o" && test "$HTTPS_PROXY" = "test-proxy" || exit 1
+printf '%s' "$PPID" > "$6"
 """)
         codex.chmod(0o700)
-        (self.folder/'proxy.json').write_text('{}')
-        (self.folder/'DEVELOPER-2').write_text('test')
-        def launch(role,p):
-            self.assertEqual(p.name,'DEVELOPER-1')
-            raise OSError('failed to start')
-        with patch.dict(os.environ,PATH=str(self.folder)):
-            answer,msg = self.run_agent(launch)
-        self.assertEqual(msg,'PASS')
-        self.assertEqual(answer.name,'DEVELOPER-2.md')
-        self.assertTrue(answer.with_suffix('.pid').exists())
+        with patch.dict(os.environ,PATH=str(self.folder),HTTPS_PROXY='test-proxy'), patch.object(
+                team,'new_session',side_effect=AssertionError('unexpected worker session')):
+            for role in team.ROLES+['COORDINATOR']:
+                def request(n):
+                    p=self.folder/f'{role}-{n+1}'
+                    p.write_text('test')
+                    return p
+                answer,msg = team.recover_agent(self.folder,role,'develop',team.time.time()+100,
+                                                self.panel,request)
+                self.assertEqual(msg,str(os.getpid()))
+                self.assertEqual(answer.name,role+'-1.md')
+                self.assertTrue(answer.with_suffix('.pid').exists())
+        self.assertFalse((self.folder/'proxy.json').exists())
+        self.assertFalse(any('RESTART' in str(c) for c in self.panel.publish.call_args_list))
+
+    def test_direct_worker_cancelled_before_start(self):
+        (self.folder/'stop').touch()
+        with patch.object(team.sp,'Popen') as launch, self.assertRaisesRegex(SystemExit,'Остановлено'):
+            team.worker(self.folder,'TESTER','develop',team.time.time()+60,1)
+        launch.assert_not_called()
