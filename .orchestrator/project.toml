@@ -1,0 +1,5 @@
+[project]
+name = "ANYKEYS"
+id = "anykeys"
+base_branch = "main"
+branch_prefix = "dev/anykeys-"
