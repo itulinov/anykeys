@@ -160,6 +160,125 @@ class ManualTests(unittest.TestCase):
         self.assertIn('5/5   100%', screen)
         self.assertNotIn('RUNNING', screen)
 
+    def test_skip_manual_acceptance(self):
+        path=self.run_dir/'manual.json'
+        original=path.read_bytes()
+        team.control('resume','',skip_manual=True)
+        self.assertEqual(self.calls,['COORDINATOR'])
+        self.assertEqual(path.read_bytes(),original)
+        self.assertIn('SKIPPED test A',(self.run_dir/'acceptance.md').read_text())
+        self.assertEqual(json.loads((self.run_dir/'state.json').read_text())['skipped'],['test A'])
+
+    def test_skip_preserves_fix(self):
+        path=self.run_dir/'manual.json'
+        rows=json.loads(path.read_text())
+        rows[0].update(status='FIX',observed='defect')
+        path.write_text(json.dumps(rows))
+        team.control('resume',self.run_dir.name,skip_manual=True)
+        self.assertEqual(self.calls,['DEVELOPER','REVIEWER','TESTER'])
+
+    def test_skip_rejects_partial_result(self):
+        path=self.run_dir/'manual.json'
+        rows=json.loads(path.read_text())
+        rows[0]['observed']='defect'
+        path.write_text(json.dumps(rows))
+        with self.assertRaises(SystemExit):
+            team.main('resume',self.run_dir.name,skip_manual=True)
+        self.assertFalse(self.calls)
+
+    def test_retry_pending_tester(self):
+        old = (self.run_dir/'manual.json').read_bytes()
+        team.control('retry','')
+        self.assertEqual(self.calls,['TESTER'])
+        state = team.pending_run(self.run_dir)
+        self.assertNotEqual(state['results'],'manual.json')
+        self.assertEqual((self.run_dir/'manual.json').read_bytes(),old)
+        prompt = next(self.run_dir.glob('resume-*/TESTER-1')).read_text()
+        self.assertIn('Повтори тестирование',prompt)
+        self.assertIn('test A',prompt)
+
+    def test_retry_tester_pass(self):
+        self.report = 'PASS'
+        team.main('retry',self.run_dir.name)
+        self.assertEqual(self.calls,['TESTER','COORDINATOR'])
+        self.assertTrue((self.run_dir/'acceptance.md').exists())
+
+    def test_retry_snapshot_guard(self):
+        Path('changed').touch()
+        with self.assertRaisesRegex(SystemExit,'изменились'):
+            team.main('retry',self.run_dir.name)
+        self.assertFalse(self.calls)
+
+    def test_changed_tray_runs_watcher_after_pass(self):
+        self.resume('PASS')
+        self.report='PASS'
+        def edit():
+            path=Path('crates/anykeys-app/src/tray.rs')
+            path.parent.mkdir(parents=True)
+            path.touch()
+        self.edit=edit
+        with patch.object(team,'gui_checks',return_value=([],{'watcher':'verified'})) as probe:
+            team.main('develop','tray')
+        self.assertEqual(probe.call_args.args[1],['tray.watcher'])
+        self.assertEqual(self.calls[-2:],['TESTER','COORDINATOR'])
+
+    def test_private_watcher_does_not_replace_visual_check(self):
+        with patch.dict(os.environ,HYPRLAND_INSTANCE_SIGNATURE=''), patch.object(
+                team,'fingerprint',return_value='snapshot'), patch.object(team.sp,'run'), patch.object(
+                team.sp,'check_output',return_value='{"watcher":[1,2]}') as invoke:
+            folder=self.run_dir/'gui-probe'
+            folder.mkdir()
+            remaining,evidence=team.gui_checks(folder,['tray.watcher','Quickshell'],'snapshot')
+        self.assertEqual(remaining,['Quickshell'])
+        self.assertEqual(invoke.call_count,1)
+        self.assertTrue(invoke.call_args.args[0][2].endswith('tray_recovery.py'))
+
+    def test_watcher_failure_blocks_acceptance(self):
+        self.resume('PASS')
+        self.report='PASS'
+        with patch.object(team,'tray_changed',return_value=True), patch.object(
+                team,'gui_checks',return_value=(['tray.watcher'],{'failure':'duplicate'})):
+            with self.assertRaisesRegex(SystemExit,'Unresolved'):
+                team.main('develop','tray')
+        self.assertEqual(self.calls.count('COORDINATOR'),1)
+        self.assertEqual(self.calls.count('TESTER'),3)
+
+    def test_graphics_to_acceptance(self):
+        self.resume('PASS')
+        self.report = team.MANUAL+'\nCHECK: tray.icon'
+        with patch.object(team,'gui_checks',return_value=([],{'icon':{'screen':[[3,4,12]]}})):
+            team.main('develop','test tray')
+        self.assertEqual(self.calls[-2:],['TESTER','COORDINATOR'])
+        self.assertEqual(team.git('branch','--show-current'),'main')
+
+    def test_gui_pending_keeps_unavailable(self):
+        state=json.loads((self.run_dir/'state.json').read_text())
+        team.pause_manual(self.run_dir,self.run_dir,state['task'],state['plan'],state['change'],
+                          state['review'],state['report'],['tray.settings','GNOME'])
+        with patch.object(team,'gui_checks',return_value=(['GNOME'],{'settings':'mapped'})):
+            team.main('gui',self.run_dir.name)
+        pending=team.pending_run(self.run_dir)
+        self.assertEqual(pending['checks'],['GNOME'])
+        self.assertIn('mapped',pending['report'])
+        panel=json.loads(next(self.run_dir.glob('gui-*/monitor.json')).read_text())
+        self.assertEqual(panel['rows']['TESTER']['status'],team.MANUAL)
+        self.assertFalse(self.calls)
+
+    def test_no_display_keeps_all_checks(self):
+        with patch.dict(os.environ,HYPRLAND_INSTANCE_SIGNATURE=''):
+            remaining,evidence=team.gui_checks(self.run_dir,['tray.icon','other'],team.fingerprint())
+        self.assertIn('unavailable',evidence)
+        self.assertEqual(remaining,['tray.icon','other'])
+
+    def test_gui_failure_returns_to_developer(self):
+        self.resume('PASS')
+        self.report=team.MANUAL+'\nCHECK: tray.icon'
+        with patch.object(team,'gui_checks',return_value=([],{'failure':'duplicate'})):
+            with self.assertRaisesRegex(SystemExit,'Unresolved'):
+                team.main('develop','test tray')
+        self.assertEqual(self.calls.count('DEVELOPER'),3)
+        self.assertEqual(self.calls.count('COORDINATOR'),1)
+
     def test_audit_panel(self):
         team.main('audit', 'test')
         path = next(team.BASE.glob('*/consensus.md')).parent
@@ -185,6 +304,27 @@ class ManualTests(unittest.TestCase):
         self.assertNotIn('без новых данных', team.render(self.run_dir, panel.data, start+91))
         panel.finish('BLOCKED', 'Timeout')
         self.assertNotIn('RUNNING', team.render(self.run_dir, panel.data, start+92))
+
+    def test_fast_forward_preserves_tracked_local_edits(self):
+        path=Path('team.md')
+        path.write_text('reviewed')
+        team.git('add','team.md')
+        team.git(*team.BOT,'commit','-m','reviewed')
+        path.write_text('local edits')
+        Path('feature').write_text('accepted')
+        base=team.git('rev-parse','HEAD')
+        team.merge_task(self.run_dir.name,base,team.fingerprint(),['team.md'],None)
+        self.assertEqual(team.git('branch','--show-current'),'main')
+        self.assertEqual(team.git('show','main:team.md'),'reviewed')
+        self.assertEqual(team.git('show','main:feature'),'accepted')
+        self.assertEqual(path.read_text(),'local edits')
+
+    def test_fast_forward_refuses_busy_main(self):
+        with tempfile.TemporaryDirectory() as worktree:
+            team.git('worktree','add',worktree,'main')
+            with self.assertRaisesRegex(SystemExit,'занята'):
+                team.finish_fast_forward(team.git('branch','--show-current'),
+                                          team.git('rev-parse','main'),team.git('rev-parse','HEAD'))
 
     def test_merge_and_cleanup(self):
         self.resume('PASS')
@@ -271,3 +411,103 @@ class ManualTests(unittest.TestCase):
         self.assertEqual(team.git('show', 'main:feature'), 'main')
         self.assertTrue(team.git('branch', '--show-current').startswith('dev/anykeys-'))
         self.assertEqual(self.calls.count('TESTER'), 1)
+
+    def test_resume_interrupted_review(self):
+        self.resume('PASS')
+        self.calls.clear()
+        real = team.recover_agent
+        def fail_review(folder, role, *args):
+            if role == 'REVIEWER':
+                raise SystemExit('lost')
+            return real(folder, role, *args)
+        with patch.object(team, 'recover_agent', fail_review):
+            with self.assertRaisesRegex(SystemExit, 'lost'):
+                team.main('develop','new task')
+        uid = team.git('branch','--show-current').split('-')[-1]
+        self.assertEqual(self.calls,['ARCHITECT','DEVELOPER'])
+        Path('extra').touch()
+        with self.assertRaisesRegex(SystemExit, 'изменился'):
+            team.main('retry',uid)
+        Path('extra').unlink()
+        self.calls.clear()
+        team.main('resume',uid)
+        self.assertEqual(self.calls,['REVIEWER','TESTER'])
+
+
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        self.panel = Mock()
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(team.time,'sleep'))
+        self.enterContext(patch.object(team,'BASE',self.folder))
+
+    def run_agent(self, launch):
+        def request(n):
+            return self.folder/f'DEVELOPER-{n+1}'
+        return team.recover_agent(self.folder,'DEVELOPER','develop',team.time.time()+100,
+                                  self.panel,launch,request)
+
+    def test_restart_once(self):
+        def launch(role,p):
+            if p.name.endswith('1'):
+                p.with_suffix('.pid').write_text('123')
+                raise OSError('lost session')
+            p.with_suffix('.md').write_text('PASS')
+        self.assertEqual(self.run_agent(launch)[1],'PASS')
+        self.assertTrue((self.folder/'DEVELOPER-1.cancel').exists())
+        self.assertEqual(team.time.sleep.call_count,15)
+
+    def test_retry_limit(self):
+        def launch(role,p):
+            p.with_suffix('.pid').write_text('123')
+            raise OSError('offline')
+        with self.assertRaisesRegex(SystemExit,'исчерпаны'):
+            self.run_agent(launch)
+        self.assertEqual(len(list(self.folder.glob('*.failure'))),4)
+        self.assertEqual(team.time.sleep.call_count,105)
+
+    def test_stop_during_backoff(self):
+        def launch(role,p):
+            (self.folder/'stop').touch()
+            p.with_suffix('.pid').write_text('123')
+            raise OSError('offline')
+        with self.assertRaisesRegex(SystemExit,'Остановлено'):
+            self.run_agent(launch)
+        self.assertEqual(len(list(self.folder.glob('*.failure'))),1)
+
+    def test_duplicate_worker(self):
+        with (self.folder/'agent.lock').open('a') as lock:
+            team.fcntl.flock(lock,team.fcntl.LOCK_EX)
+            with self.assertRaises(BlockingIOError):
+                team.execute_agent(self.folder/'p',[],None,None,'',None,0)
+
+    def test_missing_session(self):
+        with patch.object(team,'session_alive',return_value=False), patch.object(
+                team.time,'time',side_effect=[0,10,10]):
+            with self.assertRaisesRegex(RuntimeError,'agterm=False'):
+                team.await_agent(self.folder/'p','abc',100,self.panel)
+
+    def test_blocked_is_not_a_crash(self):
+        def launch(role,p):
+            p.with_suffix('.md').write_text('BLOCKED\nDecision')
+        self.assertTrue(self.run_agent(launch)[1].startswith('BLOCKED'))
+        team.time.sleep.assert_not_called()
+
+    def test_missing_pid_falls_back_to_local_codex(self):
+        codex = self.folder/'codex'
+        codex.write_text("""#!/bin/sh
+test "$5" = "-o" && test "$8" = "workspace-write" || exit 1
+printf PASS > "$6"
+""")
+        codex.chmod(0o700)
+        (self.folder/'proxy.json').write_text('{}')
+        (self.folder/'DEVELOPER-2').write_text('test')
+        def launch(role,p):
+            self.assertEqual(p.name,'DEVELOPER-1')
+            raise OSError('failed to start')
+        with patch.dict(os.environ,PATH=str(self.folder)):
+            answer,msg = self.run_agent(launch)
+        self.assertEqual(msg,'PASS')
+        self.assertEqual(answer.name,'DEVELOPER-2.md')
+        self.assertTrue(answer.with_suffix('.pid').exists())
