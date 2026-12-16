@@ -26,6 +26,7 @@ class ManualTests(unittest.TestCase):
                         'commit', '-qm', 'init'], check=True)
         self.edit = lambda: None
         self.calls = []
+        self.arch = 'PASS'
         self.report = team.MANUAL+'\nCHECK: test A'
         original = subprocess.check_output
 
@@ -41,7 +42,7 @@ class ManualTests(unittest.TestCase):
                 self.calls.append(role)
                 if role == 'DEVELOPER':
                     self.edit()
-                put(path.with_suffix('.md'), self.report if role == 'TESTER' else 'PASS')
+                put(path.with_suffix('.md'), {'TESTER': self.report, 'ARCHITECT': self.arch}.get(role, 'PASS'))
 
         put = team.put
         self.enterContext(patch.object(team.sp, 'check_output', session))
@@ -50,6 +51,43 @@ class ManualTests(unittest.TestCase):
         team.main('develop', 'test')
         self.run_dir = next(p for p in team.BASE.iterdir() if p.is_dir())
         self.calls.clear()
+
+    def test_approve_architecture(self):
+        self.resume('PASS')
+        self.arch = 'BLOCKED\nUse tray'
+        with self.assertRaisesRegex(SystemExit, 'Blocked'):
+            team.main('develop', 'indicator')
+        uid = team.git('branch', '--show-current').split('-')[-1]
+        run = team.BASE/uid
+        original = (run/'ARCHITECT-1.md').read_text()
+        self.assertIn('Use tray', team.approval_task(run))
+        Path('extra').touch()
+        with self.assertRaisesRegex(SystemExit, 'изменился'):
+            team.main('approve', uid)
+        Path('extra').unlink()
+        # Older runs only stored the report path and status.
+        team.save_state(run, dict(report='ARCHITECT-1.md'), 'BLOCKED')
+        team.git('switch', 'main')
+        with self.assertRaisesRegex(SystemExit, 'Переключитесь'):
+            team.main('approve', uid)
+        team.git('switch', 'dev/anykeys-'+uid)
+        self.calls.clear()
+        self.arch = 'PASS'
+        team.main('approve', uid)
+        self.assertEqual(self.calls, ['ARCHITECT', 'DEVELOPER', 'REVIEWER', 'TESTER'])
+        prompt = next(run.glob('approve-*/ARCHITECT-1')).read_text()
+        for item in ('indicator', 'утвердил', 'Use tray'):
+            self.assertIn(item, prompt)
+        self.assertEqual((run/'ARCHITECT-1.md').read_text(), original)
+        with self.assertRaisesRegex(SystemExit, 'только BLOCKED'):
+            team.main('approve', uid)
+
+    def test_approve_rejects_other_blocks(self):
+        for report in ('TESTER-1.md', '../ARCHITECT-1.md'):
+            team.save_state(self.run_dir, dict(report=report), 'BLOCKED')
+            with self.assertRaisesRegex(SystemExit, 'только BLOCKED'):
+                team.main('approve', self.run_dir.name)
+        self.assertEqual(self.calls, [])
 
     def coordinate(self, folder, role, mode, end, count):
         self.calls.append(role)

@@ -330,7 +330,7 @@ def monitor(folder):
 
 
 def main(mode, task):
-    if mode not in ('audit','relay','develop','resume','auto-only') or not task.strip():
+    if mode not in ('audit','relay','develop','approve','resume','auto-only') or not task.strip():
         raise SystemExit('Invalid request')
     os.umask(0o077)
     BASE.mkdir(parents=True,exist_ok=True)
@@ -400,11 +400,42 @@ def merge_task(uid, base, snapshot, excluded, resolve):
     return commit
 
 
+def approval_task(run):
+    path = run/'state.json'
+    if not path.is_file() or (run/'acceptance.md').exists():
+        raise SystemExit('Нет ожидающего решения архитектора')
+    state = json.loads(path.read_text())
+    report = state.get('report', '')
+    if state.get('status') != 'BLOCKED' or not re.fullmatch(
+            r'(?:approve-[0-9a-f]{12}/)?ARCHITECT-1[.]md', report):
+        raise SystemExit('Одобрить можно только BLOCKED от ARCHITECT')
+    if git('branch', '--show-current') != 'dev/anykeys-'+run.name:
+        raise SystemExit('Переключитесь на dev/anykeys-'+run.name)
+    if 'snapshot' in state and fingerprint() != state['snapshot']:
+        raise SystemExit('Проект изменился после заключения архитектора')
+    answer = run/report
+    monitor = answer.parent/'monitor.json'
+    if not answer.is_file() or not monitor.is_file():
+        raise SystemExit('Нет отчёта или контекста запуска')
+    context = json.loads(monitor.read_text())
+    task = context.get('task')
+    if context.get('uid') != run.name or context.get('mode') != 'develop' or not task:
+        raise SystemExit('Неверный контекст запуска')
+    status, _, body = answer.read_text().partition('\n')
+    if status != 'BLOCKED' or not body.strip() or body.startswith('exit '):
+        raise SystemExit('Нет архитектурного решения для одобрения')
+    return (task+'\n\nПользователь утвердил предложенное архитектурное решение '
+            'в рамках исходной задачи. Учти его в плане и критериях. '
+            'Отчёт архитектора ('+report+'):\n'+body.strip())
+
+
 def run_locked(mode, task):
     resume = mode in ('resume','auto-only')
-    if resume and not re.fullmatch('[0-9a-f]{12}', task):
+    approve = mode == 'approve'
+    existing = resume or approve
+    if existing and not re.fullmatch('[0-9a-f]{12}', task):
         raise SystemExit('Invalid run ID')
-    uid = task if resume else uuid.uuid4().hex[:12]
+    uid = task if existing else uuid.uuid4().hex[:12]
     run = BASE/uid
     if mode == "auto-only":
         return auto_only(run)
@@ -412,19 +443,24 @@ def run_locked(mode, task):
         state, rows = read_manual(run)
         task = state['task']
         mode = 'develop'
-    elif mode=='develop':
+    elif mode == 'develop' or approve:
+        if approve:
+            task = approval_task(run)
+            mode = 'develop'
         changes=sp.check_output(['git','status','--porcelain','-uall'],text=True)
         allowed = {'?? '+name for name in LOCAL_FILES}
         if set(changes.splitlines())-allowed:
             raise SystemExit('Existing changes: refusing to mix tasks')
-        base = git('rev-parse', 'refs/heads/main')
-        check_base(base)
-        git('switch', '-c', 'dev/anykeys-'+uid, 'main')
+        base = git('rev-parse', 'HEAD')
+        if not approve:
+            check_base(base)
+            git('switch', '-c', 'dev/anykeys-'+uid, 'main')
     if mode == 'develop':
         if resume:
             base = git('rev-parse', 'HEAD')
         excluded = git('ls-files', '--others', '--exclude-standard', '--', *LOCAL_FILES).splitlines()
-    folder = run/('resume-'+uuid.uuid4().hex[:12]) if resume else run
+    prefix = 'approve-' if approve else 'resume-'
+    folder = run/(prefix+uuid.uuid4().hex[:12]) if existing else run
     folder.mkdir(mode=0o700)
     print(folder,flush=True)
     end=int(time.time())+(1500 if mode!='develop' else 3600)
@@ -454,7 +490,11 @@ def run_locked(mode, task):
             return msg
         if not msg or msg.splitlines()[0] not in ('PASS','FIX'):
             if mode == 'develop' and (not resume or state['status'] != MANUAL):
-                save_state(run, dict(report=str(answer.relative_to(run))), 'BLOCKED')
+                blocked = dict(report=str(answer.relative_to(run)))
+                if role == 'ARCHITECT' and msg.startswith('BLOCKED\n') and not msg.startswith('BLOCKED\nexit '):
+                    blocked['snapshot'] = fingerprint()
+                    print('После проверки решения: python scripts/team.py approve', uid)
+                save_state(run, blocked, 'BLOCKED')
             raise SystemExit('Blocked: '+str(answer))
         return msg
     def wait(path, limit):
@@ -555,6 +595,8 @@ def run_locked(mode, task):
                     return
             save_state(run, state, 'FIX')
         else:
+            if approve:
+                save_state(run, dict(folder=folder.name), 'APPROVED')
             plan=ask('ARCHITECT',
                      'Подготовь только план и проверяемые критерии. PASS, если план готов '
                      'в рамках утверждённой архитектуры. Если требуется новое архитектурное '
@@ -615,4 +657,4 @@ if __name__=='__main__':
     elif len(sys.argv)==3:
         main(*sys.argv[1:])
     else:
-        sys.exit('team.py audit|develop "task" | team.py resume|auto-only RUN_ID')
+        sys.exit('team.py audit|develop "task" | team.py approve|resume|auto-only RUN_ID')
