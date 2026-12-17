@@ -63,16 +63,8 @@ impl TextInserter for WaylandPaste {
     type Window = Window;
 
     fn paste(&mut self, window: &Window, text: &str, shortcut: &str) -> io::Result<()> {
-        let mods = match shortcut {
-            "Ctrl+V" => "CTRL",
-            "Ctrl+Shift+V" => "CTRL SHIFT",
-            _ => return Err(io::ErrorKind::InvalidInput.into()),
-        };
+        let request = paste_request(window, shortcut)?;
         let selection = clipboard::copy(&mut self.guard, text, window)?;
-        let request = format!(
-            r#"/dispatch hl.dsp.send_shortcut({{mods="{mods}", key="V", window="address:{}"}})"#,
-            window.address
-        );
         selection.submit(&mut self.guard, window, request)
     }
 }
@@ -92,4 +84,30 @@ fn overrides_precede_terminal_defaults() {
         .insert(w.class.clone(), "Ctrl+Shift+V".into());
     assert_eq!(shortcut(&w, &cfg), "Ctrl+Shift+V");
     assert!(Window::parse(&serde_json::json!({})).is_err());
+}
+
+// Hyprland 0.57.2 resolves symbols in the active layout. AB04 is V/М on US/RU.
+fn paste_request(window: &Window, shortcut: &str) -> io::Result<String> {
+    let mods = match shortcut {
+        "Ctrl+V" => "CTRL",
+        "Ctrl+Shift+V" => "CTRL SHIFT",
+        _ => return Err(io::ErrorKind::InvalidInput.into()),
+    };
+    let request = format!(
+        r#"/dispatch hl.dsp.send_shortcut({{mods="{mods}", key="code:55", window="address:{}"}})"#,
+        window.address
+    );
+    Ok(request)
+}
+
+#[test]
+fn paste_targets_physical_v_in_both_modes() {
+    let w = Window::parse(&serde_json::json!({"address":"0xab","class":"Editor"})).unwrap();
+    for (binding, mods) in [("Ctrl+V", "CTRL"), ("Ctrl+Shift+V", "CTRL SHIFT")] {
+        let request = paste_request(&w, binding).unwrap();
+        assert!(request.contains(r#"key="code:55""#));
+        assert!(request.contains(&format!("mods=\"{mods}\"")));
+        assert!(request.contains(r#"window="address:0xab""#));
+    }
+    assert!(paste_request(&w, "Ctrl+X").is_err());
 }

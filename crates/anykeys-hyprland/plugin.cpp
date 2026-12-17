@@ -30,6 +30,9 @@ APICALL EXPORT std::string PLUGIN_API_VERSION() { return HYPRLAND_API_VERSION; }
 APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE) {
     if (std::string(__hyprland_api_get_hash()) != __hyprland_api_get_client_hash())
         throw std::runtime_error("Rebuild AnyKeys for this Hyprland version");
+    for (const auto& bind : Keybinds::mgr()->registry().binds())
+        if (bind->metadata().description == "AnyKeys Lua 1.1" || bind->metadata().submap == "anykeys-lua")
+            throw std::runtime_error("AnyKeys Lua already configured");
     capture = std::make_unique<Capture>(
         wl_display_get_event_loop(g_pCompositor->m_wlDisplay), Event::bus()->m_events.input, g_pSessionLockManager->m_events.lock,
         [] { return g_pSessionLockManager->isSessionLocked(); },

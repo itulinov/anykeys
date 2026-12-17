@@ -15,7 +15,7 @@ pub fn apply(ctx: &egui::Context) {
     style.visuals.extreme_bg_color = Color32::from_rgb(19, 19, 20);
     style.visuals.override_text_color = Some(Color32::from_rgb(246, 246, 247));
     style.visuals.selection.bg_fill = ACCENT;
-    style.visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    style.visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     style.spacing.item_spacing = egui::vec2(8.0, 7.0);
     style.spacing.button_padding = egui::vec2(11.0, 6.0);
     style.spacing.interact_size.y = 25.0;
@@ -48,7 +48,7 @@ pub fn apply(ctx: &egui::Context) {
         widget.corner_radius = CornerRadius::same(7);
         widget.bg_fill = surface;
         widget.weak_bg_fill = surface;
-        widget.bg_stroke = Stroke::new(1.0, border);
+        widget.bg_stroke = Stroke::new(1.0_f32, border);
     }
     ctx.set_style(style);
 }
@@ -56,7 +56,7 @@ pub fn apply(ctx: &egui::Context) {
 pub fn card() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
         .corner_radius(10)
         .inner_margin(egui::Margin::symmetric(16, 11))
 }
@@ -79,8 +79,8 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) {
                 &mut widgets.active,
             ] {
                 widget.bg_fill = ACCENT;
-                widget.bg_stroke = Stroke::new(1.0, ACCENT);
-                widget.fg_stroke = Stroke::new(1.8, Color32::WHITE);
+                widget.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+                widget.fg_stroke = Stroke::new(1.8_f32, Color32::WHITE);
             }
         }
         ui.checkbox(checked, label);
@@ -111,7 +111,7 @@ pub fn rule_row(ui: &mut egui::Ui, name: &str, enabled: bool, selected: bool) ->
     let painter = ui.painter();
     painter.rect_filled(rect, 7, surface);
     let center = egui::pos2(rect.left() + 16.0, rect.center().y);
-    let stroke = Stroke::new(1.3, color);
+    let stroke = Stroke::new(1.3_f32, color);
     if enabled {
         painter.circle_stroke(center, 6.5, stroke);
         painter.add(egui::Shape::line(
@@ -162,7 +162,7 @@ pub fn copy_revision(ui: &mut egui::Ui, revision: &str) {
             rect,
             1,
             ui.style().interact(&button).weak_bg_fill,
-            Stroke::new(1.0, Color32::WHITE),
+            Stroke::new(1.0_f32, Color32::WHITE),
             egui::StrokeKind::Inside,
         );
     }

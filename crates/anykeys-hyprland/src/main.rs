@@ -1,4 +1,5 @@
 mod chatgpt;
+mod lua;
 #[cfg(test)]
 use anykeys_core::parse;
 use anykeys_core::{Config, RuleAction};
@@ -24,6 +25,7 @@ use std::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exe = env::current_exe()?;
     match env::args().nth(1).as_deref() {
+        Some("--lua-sync") => return Ok(lua::sync()?),
         Some("--binding") => {
             let cmd = format!(
                 "'{}' --start",
@@ -114,6 +116,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             _ => Err(io::ErrorKind::ConnectionAborted.into()),
         }
     })?;
+    if lua::selected()? {
+        return Ok(lua::listen(BufReader::new(stream), initial)?);
+    }
     let sibling = exe.with_file_name("anykeys.so");
     let plugin = if sibling.is_file() {
         sibling.as_path()
@@ -256,6 +261,13 @@ fn execute(
     Ok(())
 }
 
+fn focus_address(raw: &str) -> Option<String> {
+    u64::from_str_radix(raw.trim_start_matches("0x"), 16)
+        .ok()
+        .filter(|n| *n != 0)
+        .map(|n| format!("0x{n:x}"))
+}
+
 fn forward(
     reader: impl BufRead,
     mut out: impl io::Write,
@@ -269,10 +281,7 @@ fn forward(
             // Returning to the same address must never revive an earlier capture.
             cancelled.store(true, Ordering::Release);
             cancelled = Arc::new(AtomicBool::new(false));
-            focus = u64::from_str_radix(raw.trim_start_matches("0x"), 16)
-                .ok()
-                .filter(|n| *n != 0)
-                .map(|n| format!("0x{n:x}"));
+            focus = focus_address(raw);
         } else if let Some(id) = line.strip_prefix("anykeys>>") {
             if let Ok(id) = serde_json::from_str::<String>(id) {
                 let id = match handle(&id, focus.as_deref(), cancelled.clone()) {

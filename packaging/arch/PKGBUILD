@@ -1,6 +1,6 @@
 pkgname=anykeys
-pkgver=1.0.0
-pkgrel=2
+pkgver=1.1.0
+pkgrel=1
 pkgdesc='Text snippets and keyboard sequences for Hyprland with a settings editor'
 arch=('x86_64')
 depends=('hyprland=0.57.2-12.1' 'systemd' 'glibc' 'gcc-libs' 'libglvnd' 'wayland' 'libxkbcommon'
@@ -27,6 +27,7 @@ package() {
     local release="$srcdir/target/release"
     install -Dm755 -t "$pkgdir/usr/bin" "$release"/{anykeys,anykeys-hyprland}
     install -Dm755 "$release/anykeys.so" "$pkgdir/usr/lib/anykeys/anykeys.so"
+    install -Dm644 crates/anykeys-hyprland/capture.lua "$pkgdir/usr/share/anykeys/capture.lua"
     install -Dm644 icon/default.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/anykeys.png"
     install -Dm644 -t "$pkgdir/usr/share/applications" packaging/arch/anykeys.desktop
     install -Dm644 -t "$pkgdir/usr/lib/systemd/user" packaging/arch/anykeys.service

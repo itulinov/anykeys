@@ -623,7 +623,7 @@ impl eframe::App for Editor {
                 egui::Frame::new()
                     .fill(BACKGROUND)
                     .inner_margin(egui::Margin::symmetric(14, 8))
-                    .stroke(egui::Stroke::new(1.0, BORDER)),
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -644,7 +644,7 @@ impl eframe::App for Editor {
                 egui::Frame::new()
                     .fill(BACKGROUND)
                     .inner_margin(egui::Margin::symmetric(14, 8))
-                    .stroke(egui::Stroke::new(1.0, BORDER)),
+                    .stroke(egui::Stroke::new(1.0_f32, BORDER)),
             )
             .show(ctx, |ui| {
                 if !self.message.is_empty() {
