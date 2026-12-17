@@ -112,7 +112,7 @@ return function(api, leader, timeout, revision, rules)
     -- Keep this marker after emergency disable so a service restart stays in Lua mode.
     _G.anykeysLua = {off=off}
     _G.anykeysLua.marker = assert(api.bind("CTRL + ALT + SHIFT + F12", off,
-        {submap_universal=true, description="AnyKeys Lua 1.1"}))
+        {submap_universal=true, description="AnyKeys Lua 1.1 " .. revision}))
     _G.anykeysLua.start = assert(api.on("hyprland.start", function()
         api.exec_cmd("/usr/bin/anykeys-hyprland --start")
     end))

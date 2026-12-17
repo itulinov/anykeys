@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = anykeys
+
+[Action]
+Description = Checking AnyKeys session activation...
+When = PostTransaction
+Exec = /usr/bin/env -i PATH=/usr/bin LANG=C.UTF-8 /usr/bin/timeout -k 2 135 /usr/lib/anykeys/activate hook

@@ -1,0 +1,213 @@
+#!/usr/bin/python -IS
+"""Pacman entry point. Never inspect a user's files in this process."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import subprocess as sp
+import sys
+import tempfile
+import time
+import uuid
+
+MESSAGE = "AnyKeys 1.1.3 установлен. Чтобы завершить обновление, выйдите из учётной записи и войдите снова или перезагрузите компьютер."
+REASONS = {
+    10: "несколько графических сеансов",
+    11: "недоступны пользовательская шина или systemd",
+    12: "не подтверждён сеанс Hyprland",
+    13: "не подтверждена совместимость модулей",
+    14: "не подтверждено состояние процессов или открыт редактор службы",
+    16: "не завершено восстановление сеанса",
+    17: "активация отложена до нового входа",
+    15: "службы не подтвердили запуск",
+}
+
+
+def command(*args):
+    return sp.check_output(args, timeout=3, text=True, stdin=sp.DEVNULL).strip()
+
+
+def sessions(deadline=None):
+    users = {}
+    for line in command("/usr/bin/loginctl", "list-sessions", "--no-legend", "--no-pager").splitlines():
+        if deadline is not None and deadline - time.monotonic() < 4:
+            raise TimeoutError()
+        sid = line.split()[0]
+        if not sid.isalnum():
+            raise ValueError()
+        info = dict(item.split("=", 1) for item in command(
+            "/usr/bin/loginctl", "show-session", sid, "--no-pager").splitlines() if "=" in item)
+        uid = int(info["User"])
+        if uid and info["Type"] in ("wayland", "x11") and info["Class"] in ("user", "user-early"):
+            users.setdefault(uid, []).append((sid, info))
+    for uid, group in users.items():
+        eligible = []
+        active = []
+        for sid, info in group:
+            desktop = info.get("Desktop", "").lower()
+            if (info["Type"] == "wayland" and info["Remote"] == "no"
+                    and (not desktop or "hyprland" in desktop)):
+                start = int(info["TimestampMonotonic"])
+                if start <= 0:
+                    raise ValueError()
+                eligible.append((sid, start))
+                if info["Active"] == "yes":
+                    active.append((start, sid))
+        if active:
+            start, sid = min(active)
+            yield uid, sid, sorted(eligible) if len(group) > 1 else False, start
+
+
+def launch(uid, sid, ambiguous, start, seconds, fallback=False):
+    account = pwd.getpwuid(uid)
+    runtime = f"/run/user/{uid}"
+    env = dict(ANYKEYS_LOGIN_START=str(start), PATH="/usr/bin", LANG="C.UTF-8", HOME=account.pw_dir,
+               USER=account.pw_name, LOGNAME=account.pw_name, XDG_RUNTIME_DIR=runtime,
+               DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/bus")
+    if ambiguous:
+        env["ANYKEYS_DEFER_LOGINS"] = json.dumps(ambiguous)
+    return sp.run(["/usr/bin/timeout", "-k", "1", str(seconds), "/usr/lib/anykeys/session",
+                   "ambiguous" if ambiguous else "timeout" if fallback else "package", sid],
+                  user=uid, group=account.pw_gid, extra_groups=os.getgrouplist(account.pw_name, account.pw_gid),
+                  cwd="/", env=env, stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL,
+                  timeout=seconds + 2).returncode
+
+
+TRANSACTION = Path("/run/anykeys.transaction")
+CUTOFF = Path("/run/anykeys.logind-cutoff")
+DEFERRED = Path("/run/anykeys.deferred-logins")
+UNSAVED = 19
+
+
+def publish(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        out.write(data)
+        out.flush()
+        os.fchmod(out.fileno(), 0o644)
+        os.fsync(out.fileno())
+    os.replace(out.name, path)
+    if path.read_bytes() != data:
+        raise OSError("unconfirmed deferral")
+
+
+def defer_existing_logins():
+    cutoff = time.monotonic_ns() // 1000
+    try:
+        if int(CUTOFF.read_text()) >= cutoff:
+            return
+    except (FileNotFoundError, ValueError):
+        pass
+    publish(CUTOFF, f"{cutoff}\n".encode())
+
+
+def defer_groups(groups):
+    boot = str(uuid.UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip()))
+    rows = set()
+    try:
+        saved = json.loads(DEFERRED.read_bytes())
+        if str(uuid.UUID(str(saved["boot"]))) == boot:
+            if not isinstance(saved["logins"], list):
+                raise ValueError()
+            for uid, sid, start in saved["logins"]:
+                if not (type(uid) is int and uid > 0 and isinstance(sid, str) and sid.isalnum()
+                        and type(start) is int and start > 0):
+                    raise ValueError()
+                rows.add((uid, sid, start))
+    except FileNotFoundError:
+        pass
+    before = len(rows)
+    for uid, sid, pairs, start in groups:
+        rows.update((uid, name, stamp) for name, stamp in pairs or [(sid, start)])
+    if len(rows) != before:
+        publish(DEFERRED, json.dumps(dict(boot=boot, logins=sorted(rows))).encode())
+
+
+def attempt(group, seconds, fallback=False):
+    try:
+        return launch(*group, seconds, fallback=fallback)
+    except (ValueError, KeyError, OSError, sp.SubprocessError):
+        return None
+
+
+def activate():
+    deadline = time.monotonic() + 130
+    if os.getuid() or not Path("/proc/1/root").exists() or not os.path.samefile("/", "/proc/1/root"):
+        return
+    if not Path("/run/systemd/system").is_dir():
+        return
+    if command("/usr/bin/pacman", "-Q", "anykeys") != "anykeys 1.1.3-1":
+        print("AnyKeys: версия пакета не подтверждена", file=sys.stderr)
+        return
+    # Keep the lock inode stable across atomic state replacements.
+    with TRANSACTION.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        image = Path(__file__).stat()
+        key = f"1.1.3-1 {image.st_dev} {image.st_ino} {image.st_ctime_ns}"
+        try:
+            status = TRANSACTION.read_text()
+        except FileNotFoundError:
+            status = None
+        if status in (key + " done", key + " deferred"):
+            return
+        def mark(state):
+            publish(TRANSACTION, f"{key} {state}".encode())
+
+        reasons = set()
+        skipped = []
+        interrupted = status in ("", key + " running")
+        if not interrupted:
+            mark("running")
+        try:
+            if interrupted:
+                reasons.add("предыдущая активация прервана")
+                defer_existing_logins()
+            else:
+                try:
+                    groups = list(sessions(deadline))
+                except (ValueError, KeyError, IndexError, OSError, sp.SubprocessError):
+                    reasons.add("недоступны сведения logind")
+                    defer_existing_logins()
+                    groups = []
+                for index, group in enumerate(groups):
+                    uid, sid, ambiguous, start = group
+                    seconds = 14 if ambiguous else 100
+                    remaining = deadline - time.monotonic()
+                    if remaining >= seconds + 18:
+                        print(f"AnyKeys activation uid={uid} sid={sid}", flush=True)
+                        code = attempt(group, seconds)
+                        if code == 0 and not ambiguous:
+                            print(f"AnyKeys confirmed uid={uid} sid={sid}", flush=True)
+                            continue
+                        if code in ((10, 17) if ambiguous else REASONS):
+                            reasons.add(REASONS[code])
+                            continue
+                        reasons.add("обработчик сеанса не завершил проверку")
+                        if code == UNSAVED:
+                            skipped.append(group)
+                            continue
+                        remaining = deadline - time.monotonic()
+                    else:
+                        reasons.add("истекло время проверки")
+                    if remaining < 16:
+                        skipped.extend(groups[index:])
+                        break
+                    code = attempt(group, 13, fallback=True)
+                    if code not in ((10, 17) if ambiguous else (11, 12, 17)):
+                        skipped.append(group)
+                if skipped:
+                    try:
+                        defer_groups(skipped)
+                    except (ValueError, KeyError, TypeError, OSError):
+                        defer_existing_logins()
+        except (ValueError, OSError):
+            reasons.add("не удалось сохранить системную отсрочку")
+        else:
+            mark("deferred" if reasons else "done")
+        if reasons:
+            print(MESSAGE)
+            print("AnyKeys — " + ", ".join(sorted(reasons)))
+
+
+if __name__ == "__main__":
+    activate()

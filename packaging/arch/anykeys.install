@@ -1,0 +1,32 @@
+# The new hook is not in libalpm's trigger set on first install/upgrade.
+pre_upgrade() {
+    /usr/bin/env -i PATH=/usr/bin /usr/bin/timeout 4 /usr/bin/python -IS - <<'PY' || :
+import hashlib, os
+from pathlib import Path
+if not Path("/proc/1/root").exists() or not os.path.samefile("/", "/proc/1/root"):
+    raise SystemExit
+os.umask(0o022)
+with open("/run/anykeys.previous", "a") as out:
+    for name in ("anykeys.so", "anykeys-paste.so"):
+        path = Path("/usr/lib/anykeys") / name
+        if not path.is_symlink() and path.is_file():
+            with path.open("rb") as f:
+                s = os.fstat(f.fileno())
+                print(name, s.st_dev, s.st_ino, hashlib.file_digest(f, "sha256").hexdigest(), file=out)
+PY
+}
+
+post_install() {
+    /usr/bin/env -i PATH=/usr/bin LANG=C.UTF-8 /usr/bin/timeout -k 2 135 /usr/lib/anykeys/activate install || {
+        if [ "$(/usr/bin/env -i PATH=/usr/bin /usr/bin/timeout 3 /usr/bin/pacman -Q anykeys)" = "anykeys 1.1.3-1" ]; then
+            echo 'AnyKeys 1.1.3 установлен. Чтобы завершить обновление, выйдите из учётной записи и войдите снова или перезагрузите компьютер.'
+            echo 'AnyKeys — обработчик активации не завершил проверку'
+        else
+            echo 'AnyKeys — установка пакета не подтверждена' >&2
+        fi
+    }
+}
+
+post_upgrade() {
+    post_install
+}

@@ -74,7 +74,7 @@ dependencies = [
 
 [[package]]
 name = "anykeys"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "anykeys-core",
  "eframe",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "anykeys-core"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -94,7 +94,7 @@ dependencies = [
 
 [[package]]
 name = "anykeys-hyprland"
-version = "1.1.2"
+version = "1.1.3"
 dependencies = [
  "anykeys-core",
  "libc",

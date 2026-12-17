@@ -1,0 +1,4300 @@
+#!/usr/bin/python -IS
+"""Unprivileged activation shared by pacman and graphical login."""
+from contextlib import contextmanager, ExitStack
+from typing import NamedTuple
+import ctypes
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import uuid
+import signal
+import socket
+import struct
+import stat
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+LIB = Path("/usr/lib/anykeys")
+BIN = Path("/usr/bin")
+UNITS = {"anykeys.service": BIN / "anykeys-hyprland", "anykeys-tray.service": BIN / "anykeys"}
+# dist/anykeys-1.1.2-1-x86_64.pkg.tar.zst, sha256 63a8f188...692c8.
+# Capture ticket protocol and the Lua paste entry point are unchanged.
+OLD = {
+    "anykeys": "0644f72f4a7f9a0c5f9d483b51d2655c55b7b2dee5c6bba3c3283bee79c95b55",
+    "anykeys-hyprland": "00ce993bece40f30771d33d4e00f9fa37db639dbb5c11473f031b739a91aaa01",
+    "anykeys.so": "5d58318000db40aa3829c55bbce58e0feaccf872ac789f6c6c810f2ed1a24f3e",
+    "anykeys-paste.so": "152394437b7e66802b709d76b6056e8f56f5044cf67d2310fc490ed565b9b2ce",
+}
+MESSAGE = "AnyKeys 1.1.3 установлен. Чтобы завершить обновление, выйдите из учётной записи и войдите снова или перезагрузите компьютер."
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("activation precondition failed")
+
+
+DEADLINE = None
+
+
+def run(*args):
+    return sp.check_output(args, timeout=3, text=True, stdin=sp.DEVNULL).strip()
+
+
+def system(*args):
+    return run("/usr/bin/systemctl", "--user", *args)
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def directory(path):
+    require(path.is_absolute() and ".." not in path.parts)
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    for part in path.parts[1:]:
+        try:
+            child = os.open(part, flags, dir_fd=fd)
+        finally:
+            os.close(fd)
+        fd = child
+    if os.fstat(fd).st_uid != os.getuid():
+        os.close(fd)
+        raise ValueError("foreign directory")
+    return fd
+
+
+def move_exclusive(parent, source, dest, dest_parent=None):
+    # Linux renameat2(RENAME_NOREPLACE), including for empty directories.
+    libc = ctypes.CDLL(None, use_errno=True)
+    target = parent if dest_parent is None else dest_parent
+    if libc.renameat2(parent, os.fsencode(source), target, os.fsencode(dest), 1):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+class Observation:
+    # inotify on pinned directories. The queue is evidence for one operation
+    # only. Never infer the order of two substitutions from the final inode.
+    FROM, TO, CREATE, DELETE = 0x40, 0x80, 0x100, 0x200
+    DIR = 0x40000000
+    HEADER = struct.Struct("iIII")
+
+    def __init__(self, stack, *parents):
+        libc = ctypes.CDLL(None, use_errno=True)
+        self.fd = libc.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), "inotify_init1")
+        stack.callback(os.close, self.fd)
+        self.watches = {}
+        for parent in set(parents):
+            mask = self.FROM | self.TO | self.CREATE | self.DELETE | 0xc00  # DELETE_SELF, MOVE_SELF
+            wd = libc.inotify_add_watch(self.fd, f"/proc/self/fd/{parent}".encode(), mask)
+            if wd < 0:
+                raise OSError(ctypes.get_errno(), "inotify_add_watch")
+            self.watches[parent] = wd
+
+    def events(self):
+        result = []
+        for _ in range(16):
+            try:
+                data = os.read(self.fd, 65536)
+            except BlockingIOError:
+                return result
+            require(data)
+            offset = 0
+            while offset < len(data):
+                require(len(data) - offset >= self.HEADER.size)
+                wd, mask, cookie, size = self.HEADER.unpack_from(data, offset)
+                offset += self.HEADER.size
+                # Reject overflow, loss of a watch, unmount and self events.
+                require(wd in self.watches.values() and size and offset + size <= len(data))
+                require(mask & ~self.DIR in (self.FROM, self.TO, self.CREATE, self.DELETE))
+                name = os.fsdecode(data[offset:offset + size].split(b"\0", 1)[0])
+                result.append((wd, name, mask, cookie))
+                offset += size
+        raise JournalConflict("inotify queue busy")
+
+    def moved(self, parent, src, target, dst, is_dir):
+        source, dest = (self.watches[parent], src), (self.watches[target], dst)
+        events = [e for e in self.events() if e[:2] in (source, dest)]
+        require(len(events) in (2, 3, 4))
+        cookie = events[-1][3]
+        kind = self.DIR if is_dir else 0
+        require(cookie and events[-2:] == [(*source, kind | self.FROM, cookie),
+                                           (*dest, kind | self.TO, cookie)])
+        if len(events) == 2:
+            return False
+        if len(events) == 3:
+            # rename over an existing entry emits MOVED_TO alone for that
+            # name. The replacement must precede our distinct move pair.
+            wd, name, mask, incoming = events[0]
+            require((wd, name) == source and mask == kind | self.TO and incoming and incoming != cookie)
+            return True
+        # The old source left and a replacement arrived BEFORE our pair.
+        first, second = events[:2]
+        require(first[:2] == second[:2] == source)
+        require(first[2] in (kind | self.FROM, kind | self.DELETE))
+        require(second[2] in (kind | self.TO, kind | self.CREATE))
+        require((first[3] != 0) == bool(first[2] & self.FROM))
+        require((second[3] != 0) == bool(second[2] & self.TO))
+        require(cookie not in (first[3], second[3]))
+        return True
+
+
+def prepare_directory(stack, parent, claim):
+    temporary = claim.with_name(".anykeys-retired-" + uuid.uuid4().hex)
+    watch = Observation(stack, parent)
+    os.mkdir(temporary.name, 0o700, dir_fd=parent)
+    folder = os.open(temporary.name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, folder)
+    item = Created(stack, parent, temporary, folder)
+    item.verify()
+    require(item.is_dir and stat.S_IMODE(item.info.st_mode) == 0o700)
+    events = [e for e in watch.events() if e[1] == temporary.name]
+    require(events == [(watch.watches[parent], temporary.name, watch.CREATE | watch.DIR, 0)])
+    return item, folder
+
+
+def capture_name(item, dest, target=None, *, isolate=True):
+    """Move a pinned file. A late occupant must never be returned as the source."""
+    parent, name = item.parent, item.path.name
+    folder = parent if target is None else target
+    with ExitStack() as stack:
+        watch = Observation(stack, parent, folder)
+        item.verify()
+        if target is None:
+            move_exclusive(parent, name, dest)
+        else:
+            move_exclusive(parent, name, dest, target)
+        fd = os.open(dest, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+        stack.callback(os.close, fd)
+        actual = os.fstat(fd)
+        require(stat.S_ISREG(actual.st_mode) and actual.st_uid == os.getuid())
+        early = watch.moved(parent, name, folder, dest, False)
+        if early:
+            # Restore only the inode we actually captured, even if the
+            # destination changes during linkat. Never overwrite an occupant.
+            try:
+                require(not os.path.samestat(item.info, actual))
+                os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=parent, follow_symlinks=True)
+                require(os.path.samestat(actual, os.stat(name, dir_fd=parent, follow_symlinks=False)))
+                require(os.path.samestat(actual, os.stat(dest, dir_fd=folder, follow_symlinks=False)))
+                if isolate:
+                    # The extra link can itself be substituted just before
+                    # isolation. Observe that move too, but do not recurse
+                    # beyond restoring its source from the captured fd.
+                    path = Path(os.readlink(f"/proc/self/fd/{folder}")) / dest
+                    extra = Created(stack, folder, path, fd)
+                    isolated = ".anykeys-retired-" + uuid.uuid4().hex
+                    capture_name(extra, isolated, isolate=False)
+                    extra.verify(isolated)
+            except (OSError, ValueError):
+                pass
+            raise JournalConflict(name)
+        require(os.path.samestat(item.info, actual))
+
+
+class Created:
+    """Keep the original inode pinned even if its last name disappears."""
+    sha = None
+    isolated = None
+    retirement = None
+    retained = False
+
+    def __init__(self, stack, parent, path, fd):
+        self.stack = stack
+        self.parent = parent
+        self.path = path
+        self.fd = os.dup(fd)
+        stack.callback(os.close, self.fd)
+        self.info = os.fstat(fd)
+        require(self.info.st_uid == os.getuid())
+        self.is_dir = stat.S_ISDIR(self.info.st_mode)
+        require(self.is_dir or stat.S_ISREG(self.info.st_mode))
+
+    def verify(self, name=None):
+        current = directory(self.path.parent)
+        try:
+            require(os.path.samestat(os.fstat(current), os.fstat(self.parent)))
+        finally:
+            os.close(current)
+        name = name or self.path.name
+        info = os.stat(name, dir_fd=self.parent, follow_symlinks=False)
+        require(os.path.samestat(info, self.info) and info.st_uid == os.getuid()
+                and stat.S_IFMT(info.st_mode) == stat.S_IFMT(self.info.st_mode))
+        if self.sha is not None:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=self.parent)
+            with os.fdopen(fd, "rb") as stream:
+                require(os.path.samestat(info, os.fstat(fd)))
+                require(hashlib.file_digest(stream, "sha256").hexdigest() == self.sha)
+                require(info.st_ctime_ns == os.fstat(fd).st_ctime_ns)
+
+    def link(self, parent, name):
+        self.verify()
+        self.pin(parent, name)
+
+    def pin(self, parent, name):
+        # dst_dir_fd forces linkat(AT_SYMLINK_FOLLOW). Unlike AT_EMPTY_PATH
+        # this works without capabilities. Never resolve the source by name.
+        require(os.path.samestat(self.info, os.fstat(self.fd)))
+        os.link(f"/proc/self/fd/{self.fd}", name, dst_dir_fd=parent, follow_symlinks=True)
+
+    def remove(self):
+        # Linux has no unlink-by-inode. Retire names in the volatile runtime
+        # directory and leave reclamation to its teardown. Even a random
+        # destination can be replaced immediately after verification.
+        self.verify()
+        require(not self.is_dir)
+        name = self.path.name
+        isolated = self.retirement or ".anykeys-retired-" + uuid.uuid4().hex
+        capture_name(self, isolated)
+        self.verify(isolated)
+        self.isolated = isolated
+
+    def discard(self):
+        if self.isolated or self.retained:
+            return
+        try:
+            self.remove()
+        except (OSError, ValueError):
+            pass
+
+
+class Cleanup(dict):
+    """Exclusive runtime receipt for a verified committed publication."""
+
+
+class InitialOwner(dict):
+    pass
+
+
+def write(path, data, expected=..., *, receipt=None):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        parent = directory(path.parent)
+        stack.callback(os.close, parent)
+        out = tempfile.NamedTemporaryFile(dir=f"/proc/self/fd/{parent}", prefix=".anykeys-stage-",
+                                          mode="wb", delete=False)
+        staged = path.parent / Path(out.name).name
+        with out:
+            item = Created(stack, parent, staged, out.fileno())
+            stack.callback(item.discard)
+            if path.name == ".recovery":
+                require(isinstance(data, (InitialOwner, Publication)))
+                # Bind the private envelope to the file we actually created.
+                # Legacy envelopes lack this field. Progress formats are unchanged.
+                data["owner_id"] = object_id(item.info)
+                require(data["state"]["directory"] == object_id(os.fstat(parent)))
+            if isinstance(data, Cleanup):
+                data["owner_id"] = object_id(item.info)
+            payload = journal_bytes(data)
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+            item.sha = hashlib.sha256(payload).hexdigest()
+        item.verify()
+        if isinstance(data, Cleanup):
+            item.link(parent, path.name)
+            os.fsync(parent)
+            result = pending_record(path)
+            require(result and result[::2] == (item.info.st_ino, payload))
+            return result
+        if isinstance(data, Publication):
+            return publish_record(path, data, item)
+        if isinstance(data, InitialOwner):
+            cleanup = data.cleanup
+            require(os.path.samestat(os.fstat(parent), os.fstat(cleanup.folder)))
+            owner = Created(cleanup.handles, cleanup.folder, path, item.fd)
+            owner.sha = item.sha
+            try:
+                move_exclusive(parent, staged.name, path.name)
+            except FileExistsError:
+                raise
+            except BaseException:
+                cleanup.callback(owner.discard)
+                raise
+            cleanup.callback(owner.discard)
+            cleanup.files.append(owner)
+            owner.verify()
+            data.result = pending_record(path)
+            require(data.result and data.result[::2] == (item.info.st_ino, payload))
+        elif expected is ...:
+            os.replace(staged, path)
+        else:
+            return change_pending(path, expected, item, receipt=receipt)
+
+
+def peer(path):
+    require(path.is_socket() and path.stat().st_uid == os.getuid())
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(1)
+        sock.connect(str(path))
+        pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        require(uid == os.getuid() and pid > 1)
+        return pid
+
+
+PROC = Path("/proc")
+GROUPS = Path("/sys/fs/cgroup")
+MIGRATION = runpy.run_path(str(Path(__file__).with_name("migrate-user")))
+KEYS = ("HYPRLAND_INSTANCE_SIGNATURE", "WAYLAND_DISPLAY", "XDG_CONFIG_HOME", "XDG_DATA_HOME")
+
+
+def login_identity(sid, exclusive=True):
+    uid = os.getuid()
+    ids = run("/usr/bin/loginctl", "show-user", str(uid), "-p", "Sessions", "--value").split()
+    graphical = {}
+    for item in ids:
+        require(item.isalnum())
+        info = dict(line.split("=", 1) for line in run(
+            "/usr/bin/loginctl", "show-session", item, "--no-pager").splitlines() if "=" in line)
+        require(int(info["User"]) == uid)
+        if info["Class"] in ("user", "user-early") and info["Type"] in ("wayland", "x11"):
+            graphical[item] = info
+    if exclusive:
+        require(len(graphical) == 1)
+        sid = sid or next(iter(graphical))
+    info = graphical[sid]
+    require(info["Active"] == "yes" and info["Remote"] == "no" and info["Type"] == "wayland")
+    require(not info.get("Desktop") or "hyprland" in info["Desktop"].lower())
+    start = int(info["TimestampMonotonic"])
+    require(start > 0)
+    return dict(session=sid, uid=uid, boot=str(uuid.UUID((PROC / "sys/kernel/random/boot_id").read_text().strip())),
+                start=start)
+
+
+def deferred_pairs(record):
+    primary = (record["session"], record["start"])
+    entries = record.get("logins", [list(primary)])
+    require(isinstance(entries, list))
+    pairs = set()
+    for entry in entries:
+        require(isinstance(entry, list) and len(entry) == 2)
+        sid, start = entry
+        require(isinstance(sid, str) and sid.isalnum() and type(start) is int and start > 0)
+        pairs.add((sid, start))
+    require(primary in pairs)
+    return pairs
+
+
+def new_login(previous, current):
+    validate_login(current)
+    require(previous["version"] == "1.1.3" and previous["session"].isalnum())
+    if "observed" in previous:
+        require(type(previous["uid"]) is int and previous["uid"] == current["uid"] and "start" not in previous)
+        require(str(uuid.UUID(previous["boot"])) == previous["boot"])
+        require(type(previous["observed"]) is int and previous["observed"] > 0)
+        return (previous["boot"] != current["boot"] or previous["session"] != current["session"]
+                or current["start"] > previous["observed"])
+    if not {"boot", "uid", "start"}.intersection(previous):
+        # A legacy SID alone cannot prove this is the deferred login.
+        require(previous["session"] != current["session"])
+        return True
+    require(type(previous["uid"]) is int and previous["uid"] == current["uid"])
+    require(type(previous["start"]) is int and previous["start"] > 0)
+    require(str(uuid.UUID(previous["boot"])) == previous["boot"])
+    pairs = deferred_pairs(previous)
+    return previous["boot"] != current["boot"] or (current["session"], current["start"]) not in pairs
+
+
+def started(proc):
+    return int((proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+
+
+def compositor(runtime, sid):
+    signature = os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+    display = os.environ["WAYLAND_DISPLAY"]
+    require(signature and all(c.isalnum() or c in "_-" for c in signature))
+    require(display.startswith("wayland-") and Path(display).name == display)
+    directory = runtime / "hypr" / signature
+    pid = peer(runtime / display)
+    require(pid == peer(directory / ".socket.sock") == peer(directory / ".socket2.sock"))
+    proc = Path(f"/proc/{pid}")
+    require((proc / "exe").samefile(BIN / "Hyprland"))
+    require(sid and sid.isalnum())
+    env = (proc / "environ").read_bytes().split(b"\0")
+    scopes = [part for part in (proc / "cgroup").read_text().strip().split("/")
+              if part.startswith("session-") and part.endswith(".scope")]
+    if scopes:
+        require(scopes == [f"session-{sid}.scope"])
+    else:
+        require(f"XDG_SESSION_ID={sid}".encode() in env)
+    version = json.loads(run("/usr/bin/hyprctl", "-j", "version"))
+    require(version["tag"].lstrip("v") == "0.57.2")
+    return proc
+
+
+def mappings(lines):
+    found = {}
+    for line in lines:
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6:
+            continue
+        path = Path(fields[5].removesuffix(" (deleted)"))
+        if path.name not in ("anykeys.so", "anykeys-paste.so"):
+            continue
+        require(path == LIB / path.name)
+        dev = os.makedev(*(int(part, 16) for part in fields[3].split(":")))
+        identity = [dev, int(fields[4])]
+        require(found.setdefault(path.name, identity) == identity)
+    return found
+
+
+PREVIOUS = Path("/run/anykeys.previous")
+
+
+def lua_files():
+    root = Path(os.getenv("XDG_CONFIG_HOME", ""))
+    directory = (root if root.is_absolute() else Path.home() / ".config") / "anykeys"
+    result = []
+    for name in ("config.json", "capture.lua"):
+        try:
+            info = (directory / name).stat()
+        except FileNotFoundError:
+            if name != "config.json":
+                raise
+            result.append(None)  # Built-in defaults
+        else:
+            result.append((info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size))
+    return result
+
+
+def lua_expected():
+    files = lua_files()
+    data = json.loads(run(str(BIN / "anykeys-hyprland"), "--lua-expected"))
+    require(isinstance(data, dict) and set(data) == {"active", "leader", "codes", "revision"})
+    require(type(data["leader"]) is int and data["leader"] in (*range(67, 77), 95, 96))
+    revision = data["revision"]
+    require(isinstance(revision, str) and str(uuid.UUID(revision)) == revision.lower())
+    codes = data["codes"]
+    require(isinstance(codes, list) and data["active"] is bool(codes))
+    require(all(type(c) is int and (10 <= c <= 19 or 24 <= c <= 33 or 38 <= c <= 46
+                                   or 52 <= c <= 58) for c in codes))
+    require(sorted(set(codes)) == codes and lua_files() == files)
+    return dict(data, files=files)
+
+
+def modules(proc, images, cache, ready=False):
+    known = {}
+    cached = json.loads(cache.read_text()) if cache.exists() else {}
+    if PREVIOUS.exists():
+        for row in PREVIOUS.read_text().splitlines():
+            name, dev, ino, sha = row.split()
+            require(name in ("anykeys.so", "anykeys-paste.so") and dev.isdecimal()
+                    and ino.isdecimal() and int(ino) > 0 and len(sha) == 64 and len(bytes.fromhex(sha)) == 32)
+            known.setdefault(f"{name}:{dev}:{ino}", set()).add(sha)
+    loaded = mappings((proc / "maps").read_text().splitlines())
+    require(len(set(map(tuple, loaded.values()))) == len(loaded))
+    verified = {}
+    for name, (dev, ino) in loaded.items():
+        stat = (LIB / name).stat()
+        key = f"{name}:{dev}:{ino}"
+        if (stat.st_dev, stat.st_ino) == (dev, ino):
+            sha = images[name]
+        else:
+            sha, = known.get(key, ())
+        require(cached.get(key, sha) == sha and known.get(key, {sha}) == {sha})
+        require(sha in (images[name], OLD[name]))
+        verified[key] = sha
+    plugins = json.loads(run("/usr/bin/hyprctl", "-j", "plugin", "list"))
+    versions = [item["version"] for item in plugins if item["name"] == "anykeys"]
+    binds = json.loads(run("/usr/bin/hyprctl", "-j", "binds"))
+    require(not any(b.get("submap") == "anykeys-poc" for b in binds))
+    markers = [b["description"] for b in binds
+               if str(b.get("description", "")).startswith("AnyKeys Lua")]
+    require(all(not b.get("submap", "").startswith("anykeys-") or b["submap"] == "anykeys-lua" for b in binds))
+    lua = any(b.get("submap") == "anykeys-lua" for b in binds)
+    if markers or lua:
+        expected = lua_expected()
+        require(markers == ["AnyKeys Lua 1.1 " + expected["revision"]] and lua == expected["active"])
+        def paired(code, submap):
+            releases = [b.get("release") for b in binds if b.get("submap", "") == submap
+                        and b.get("keycode") == code and b.get("modmask") == 0]
+            return len(releases) == 2 and any(r is True for r in releases) and any(r is False for r in releases)
+
+        codes = set()
+        for bind in binds:
+            if bind.get("submap") != "anykeys-lua":
+                continue
+            code = bind.get("keycode")
+            require(type(code) is int and code >= 0)
+            if code:  # catchall and mouse reset bindings have no keyboard code
+                require(bind.get("modmask") == 0)
+                codes.add(code)
+        required = {9, expected["leader"], *expected["codes"]} if lua else set()
+        require(codes == required)
+        require(all(paired(code, "anykeys-lua") for code in codes))
+        require(not lua or paired(expected["leader"], ""))
+        lua = expected
+    if "anykeys.so" in loaded:
+        sha = next(value for key, value in verified.items() if key.startswith("anykeys.so:"))
+        require(not lua and versions == ["1.1.2" if sha == OLD["anykeys.so"] else "1.1.3"])
+    else:
+        require(not versions and (lua or not ready))
+    write(cache, verified)
+    return lua
+
+
+def members(group):
+    require(group.startswith("/") and group != "/" and ".." not in Path(group).parts)
+    root = GROUPS / group[1:]
+    def visit(directory):
+        result = {int(pid) for pid in (directory / "cgroup.procs").read_text().split()}
+        for child in directory.iterdir():
+            if child.is_dir():
+                result.update(visit(child))
+        return result
+    return visit(root)
+
+
+def service(unit, legacy="", override="", check_display=True, thaw=False):
+    info = dict(line.split("=", 1) for line in system(
+        "show", unit, "--all", "-p", "MainPID,FragmentPath,DropInPaths,ActiveState,SubState,ControlGroup").splitlines())
+    pid, group = int(info["MainPID"]), info["ControlGroup"]
+    require(info["DropInPaths"] in ("", override))
+    if info["FragmentPath"] != "/usr/lib/systemd/user/" + unit:
+        require(not pid and legacy and unit == "anykeys.service" and info["FragmentPath"] == legacy)
+    state = dict(pid=pid, group=group, state=info["ActiveState"])
+    if not pid:
+        restarting = override and info.get("SubState") == "auto-restart" and info["ActiveState"] == "activating"
+        require(info["ActiveState"] in ("inactive", "failed") or restarting)
+        if group:
+            require(group.startswith("/") and ".." not in Path(group).parts)
+            if (GROUPS / group[1:]).exists():
+                require(not members(group))
+        return state
+    require(pid > 1 and info["ActiveState"] == "active")
+    participants = members(group)
+    # Only thaw may include children. Restart always requires a solitary MainPID.
+    require(pid in participants if thaw else participants == {pid})
+    proc = PROC / str(pid)
+    start = started(proc)
+    require(proc.stat().st_uid == os.getuid() and (proc / "cgroup").read_text().strip() == "0::" + group)
+    exe = proc / "exe"
+    image = exe.stat()
+    path = os.readlink(exe).removesuffix(" (deleted)")
+    require((proc / "cmdline").read_bytes() == os.fsencode(path) + b"\0")
+    env = (proc / "environ").read_bytes().split(b"\0")
+    for key in KEYS[:2] if check_display else ():
+        require(f"{key}={os.environ[key]}".encode() in env)
+    require(start == started(proc) and os.path.samestat(image, exe.stat()))
+    return dict(state, start=start, image=[image.st_dev, image.st_ino], path=path)
+
+
+def processes(ready=False, legacy=""):
+    states = {unit: service(unit, legacy) for unit in UNITS}
+    pids = {s["pid"] for s in states.values()}
+    actions = {}
+    for unit, binary in UNITS.items():
+        state = states[unit]
+        pid = state["pid"]
+        if not pid:
+            require(not ready)
+            actions[unit] = state
+            continue
+        exe = PROC / str(pid) / "exe"
+        require(state["path"] == str(binary))
+        if not exe.samefile(binary):
+            require(not ready and digest(exe) in (OLD[binary.name], digest(binary)))
+            actions[unit] = state
+    for proc in PROC.glob("[0-9]*"):
+        try:
+            if proc.stat().st_uid != os.getuid() or int(proc.name) in pids:
+                continue
+            args = (proc / "cmdline").read_bytes().split(b"\0")
+            if not args[0]:
+                continue
+            try:
+                name = Path(os.readlink(proc / "exe").removesuffix(" (deleted)")).name
+            except PermissionError:
+                require(Path(os.fsdecode(args[0])).name not in ("anykeys", "anykeys-hyprland"))
+                continue
+            if name == "anykeys":
+                require(args[1:] == [b"--settings", b""])
+            elif name == "anykeys-hyprland":
+                require(args[1:] in ([b"--start", b""], [b"--launch", b""]))
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    require(tray_owner() == states["anykeys-tray.service"]["pid"])
+    return states, actions
+
+
+def channel_owned(channel, pid):
+    if not channel.is_socket() or channel.stat().st_uid != os.getuid():
+        return False
+    rows = [line.split(maxsplit=7) for line in (PROC / "net/unix").read_text().splitlines()]
+    sockets = [row[6] for row in rows if len(row) == 8 and row[7] == str(channel)]
+    if len(sockets) != 1:
+        return False
+    for fd in (PROC / str(pid) / "fd").iterdir():
+        try:
+            if os.readlink(fd) == f"socket:[{sockets[0]}]":
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def tray_owner():
+    for line in run("/usr/bin/busctl", "--user", "--no-pager", "--no-legend", "list").splitlines():
+        fields = line.split()
+        if fields and fields[0] == "local.anykeys.Tray":
+            return int(fields[1])
+    return 0
+
+
+def override_path(runtime, unit):
+    return runtime / "systemd/user" / (unit + ".d") / "99-anykeys-restore.conf"
+
+
+def override_content(source):
+    return f"[Service]\nType=exec\nExecStart=\nExecStart={source}\n"
+
+
+def file_id(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid())
+    return [info.st_dev, info.st_ino]
+
+
+def prepare_override(runtime, unit, source, cleanup):
+    override = override_path(runtime, unit)
+    override.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    require(override.parent.resolve() == override.parent and override.parent.stat().st_uid == os.getuid())
+    staged = source.parent / unit
+    with create_file(cleanup, staged) as (out, item):
+        payload = override_content(source).encode()
+        out.write(payload)
+        out.flush()
+        os.fsync(out.fileno())
+        item.sha = hashlib.sha256(payload).hexdigest()
+        item.verify()
+    probe = override.parent / ("." + source.parent.name)
+    parent = directory(probe.parent)
+    cleanup.handles.callback(os.close, parent)
+    link = Created(cleanup.handles, parent, probe, item.fd)
+    link.sha = item.sha
+    try:
+        os.link(staged.name, probe.name, src_dir_fd=cleanup.folder, dst_dir_fd=parent, follow_symlinks=False)
+    except FileExistsError:
+        raise
+    except BaseException:
+        link.discard()
+        raise
+    link.remove()
+    item.verify()
+    return file_id(staged)
+
+
+def owned_override(override, source, staged_id):
+    return (not override.is_symlink() and override.is_file()
+            and (staged_id is None or file_id(override) == staged_id)
+            and override.read_text() == override_content(source))
+
+
+def pinned_override(stack, path, source, identity):
+    parent = directory(path.parent)
+    stack.callback(os.close, parent)
+    fd = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+    stack.callback(os.close, fd)
+    item = Created(stack, parent, path, fd)
+    require(not item.is_dir and object_id(item.info) == identity)
+    item.sha = hashlib.sha256(override_content(source).encode()).hexdigest()
+    item.verify()
+    return item
+
+
+def legacy_proof(override, source):
+    return override.with_name(".anykeys-restore-" + source.parent.name)
+
+
+def legacy_override(override, source, created=None):
+    # Pre-staging journals lack an inode. Remember the first observation
+    # across retries, even if a replacement has identical ExecStart bytes.
+    proof = legacy_proof(override, source)
+    if created is not None or os.path.lexists(override):
+        identity = created if created is not None else file_id(override)
+        with ExitStack() as stack:
+            item = pinned_override(stack, override, source, identity)
+            if not os.path.lexists(proof):
+                item.link(item.parent, proof.name)
+            item.verify(proof.name)
+            item.verify()
+        return identity
+    if os.path.lexists(proof):
+        # A previous attempt moved the drop-in but not its evidence.
+        identity = file_id(proof)
+        with ExitStack() as stack:
+            item = pinned_override(stack, proof, source, identity)
+            item.verify(retirement_name(identity))
+            item.remove()
+    return None
+
+
+def retire_override(override, source, identity, legacy):
+    with ExitStack() as stack:
+        item = pinned_override(stack, override, source, identity)
+        if legacy:
+            proof = legacy_proof(override, source)
+            witness = pinned_override(stack, proof, source, identity)
+            item.retirement = retirement_name(identity)
+        item.remove()
+        require(not os.path.lexists(override))
+        item.verify(item.isolated)
+        if legacy:
+            witness.remove()
+            require(not os.path.lexists(override))
+
+
+class LoginChanged(ValueError):
+    """Stop rollback without consuming the remaining recovery obligations."""
+
+
+def confirm_login(identity):
+    try:
+        current = login_identity(identity["session"])
+    except Exception as error:
+        raise LoginChanged("cannot confirm exclusive login") from error
+    validate_login(current)
+    if current != identity:
+        raise LoginChanged("login changed")
+    return current
+
+
+def restore(runtime, unit, original, source, staged_id, identity, environment=None):
+    override = override_path(runtime, unit)
+    restored_pid = published = None
+    try:
+        if staged_id is None:
+            published = legacy_override(override, source)
+        elif os.path.lexists(override):
+            require(owned_override(override, source, staged_id))
+            published = staged_id
+        current = service(unit, override=str(override))
+        if current == {k: v for k, v in original.items() if k != "sha"}:
+            if current["pid"]:
+                require(digest(PROC / str(current["pid"]) / "exe") == original["sha"])
+            return
+        if current["pid"]:
+            exe = PROC / str(current["pid"]) / "exe"
+            if original["pid"] and exe.samefile(source):
+                require(digest(exe) == original["sha"])
+                restored = current
+                restored_pid = current["pid"]
+                return restored_pid
+            require(exe.samefile(UNITS[unit]))
+        if not original["pid"]:
+            confirm_login(identity)
+            system("stop", unit)
+            require(not service(unit)["pid"])
+            return
+        require(not source.is_symlink() and source.is_file() and digest(source) == original["sha"])
+        require(original["sha"] in (OLD[UNITS[unit].name], digest(UNITS[unit])))
+        require(os.access(source, os.X_OK))
+        confirm_login(identity)
+        if published is None:
+            if staged_id is None:  # pre-staging format 1 journals
+                override.parent.mkdir(parents=True, exist_ok=True)
+                with override.open("x") as out:
+                    created = object_id(os.fstat(out.fileno()))
+                    out.write(override_content(source))
+                published = legacy_override(override, source, created)
+            else:
+                with ExitStack() as stack:
+                    staged = pinned_override(stack, source.parent / unit, source, staged_id)
+                    parent = directory(override.parent)
+                    stack.callback(os.close, parent)
+                    staged.link(parent, override.name)
+                    published = staged_id
+                    staged.verify()
+        require(owned_override(override, source, published))
+        confirm_login(identity)
+        system("daemon-reload")
+        confirm_login(identity)
+        verify_manager_environment(environment)
+        system("restart", unit)
+        restored = service(unit, override=str(override))
+        require(restored["pid"] and (PROC / str(restored["pid"]) / "exe").samefile(source))
+        require(digest(PROC / str(restored["pid"]) / "exe") == original["sha"])
+        restored_pid = restored["pid"]
+        return restored_pid
+    finally:
+        if published is not None:
+            retire_override(override, source, published, staged_id is None)
+        require(not os.path.lexists(override))
+        # A previous attempt may have retired the file but failed to reload.
+        if published or restored_pid:
+            system("daemon-reload")
+            # Without an override argument service requires the packaged
+            # fragment and empty DropInPaths in the manager's live state.
+            normal = service(unit)
+            if restored_pid:
+                require(normal == restored)
+
+
+class JournalConflict(ValueError):
+    pass
+
+
+class Transaction(dict):
+    # Attributes are deliberately excluded from the public JSON.
+    conflict = False
+    active_conflict = False
+    commit_uncertain = False
+    untouched = False
+    private = None
+    owner = None
+    active = None
+    guard = None
+    generations = None
+
+    def check(self, path):
+        try:
+            changed = pending_record(path) != self.snapshot
+        except (ValueError, OSError):
+            changed = True
+        if self.conflict or changed:
+            self.conflict = True
+            raise JournalConflict(path.name)
+
+
+class Publication(dict):
+    def __init__(self, value, expected, before=None, validate=None):
+        super().__init__(value)
+        self.validate = validate
+        self.expected = expected
+        self.before = before
+        self.linked = self.result = self.restored = None
+        self.uncertain = False
+
+
+def fingerprint(record):
+    return pending_token(record)[::2] if record else None
+
+
+def removal_name(info, previous):
+    return "remove-%x-%x-%x-%s" % (*object_id(info), *previous)
+
+
+def removal_marker(folder, previous):
+    name = removal_name(os.fstat(folder), previous)
+    require(name in os.listdir(folder))
+    info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    require(stat.S_ISREG(info.st_mode) and not info.st_size and info.st_uid == os.getuid())
+    return info
+
+
+def validate_id(pair):
+    require(type(pair) is list and len(pair) == 2 and all(type(n) is int and n > 0 for n in pair))
+
+
+def validate_uuid(value):
+    require(type(value) is str and str(uuid.UUID(value)) == value)
+
+
+def validate_fingerprint(value):
+    require(type(value) is list and len(value) == 2)
+    validate_token([value[0], 1, value[1]])
+
+
+def evidence_anchor(record):
+    return ".anykeys-retired-seal-%d-%s" % tuple(fingerprint(record))
+
+
+def publish_evidence(path, payload, parent, check):
+    """Only regular files are published. Neither link resolves a source name."""
+    with ExitStack() as stack:
+        stage = path.with_name(".anykeys-retired-e-" + uuid.uuid4().hex)
+        fd = os.open(stage.name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
+        with os.fdopen(fd, "wb") as stream:
+            item = Created(stack, parent, stage, fd)
+            raw = journal_bytes(dict(payload, owner_id=object_id(item.info)))
+            stream.write(raw)
+            stream.flush()
+            os.fchmod(fd, 0o400)
+            os.fsync(fd)
+        item.sha = hashlib.sha256(raw).hexdigest()
+        item.link(parent, evidence_anchor((item.info.st_ino, 0, raw)))
+        os.fsync(parent)
+        check()
+        item.link(parent, path.name)
+        os.fsync(parent)
+        check()
+        result = evidence(path)
+        require(result[::2] == (item.info.st_ino, raw))
+        return result
+
+
+def evidence(path):
+    record = pending_record(path)
+    require(record and stat.S_IMODE(path.lstat().st_mode) == 0o400)
+    require(pending_record(path.with_name(evidence_anchor(record))) == record)
+    value = json.loads(record[2])
+    require(type(value) is dict and journal_bytes(value) == record[2])
+    validate_id(value.get("owner_id"))
+    require(value["owner_id"] == [path.parent.stat().st_dev, record[0]])
+    return record
+
+
+def legacy_claim(path):
+    if path.name == "pending.json":
+        return path.with_name(".pending-claim")
+    return path.with_name("." + path.name.lstrip(".") + ".claim")
+
+
+def generation_prefix(path):
+    return ".anykeys-retired-gen-" + path.name + "-"
+
+
+class Generation(NamedTuple):
+    path: Path
+    opening: tuple
+    result: tuple | None
+
+    @property
+    def header(self):
+        return json.loads(self.opening[2])
+
+    @property
+    def claim(self):
+        return self.path.with_name(self.header["directory"])
+
+    @property
+    def outcome(self):
+        return json.loads(self.result[2]) if self.result else None
+
+
+def contents(claim):
+    return {key: fingerprint(pending_record(claim / key)) for key in sorted(os.listdir(claim))}
+
+
+def check_folder(claim, header):
+    info = claim.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700)
+    require(claim.name == header["directory"] and object_id(info) == header["folder"])
+    require(object_id(claim.parent.stat()) == header["parent"])
+
+
+def generation(path):
+    try:
+        return read_generation(path)
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, FileNotFoundError) as error:
+        raise JournalConflict("invalid generation for " + path.name) from error
+
+
+def read_generation(path):
+    """Replay the single chain. A missing result always leaves an open operation."""
+    prefix = generation_prefix(path)
+    entries = os.listdir(path.parent)
+    names = {name for name in entries if name.startswith(prefix)}
+    last = None
+    legacy = legacy_claim(path)
+    adopted = False
+    for number in range(1, (len(names) + 1) // 2 + 1):
+        base = prefix + str(number)
+        opening, result = base + "-open", base + "-result"
+        require(opening in names and (not last or last.result))
+        names.remove(opening)
+        record = evidence(path.with_name(opening))
+        value = json.loads(record[2])
+        require(set(value) == {"version", "name", "number", "operation", "directory", "parent", "folder",
+                               "previous", "candidate", "predecessor", "owner_id", "marker"})
+        require(type(value["version"]) is int and value["version"] == 1 and value["name"] == path.name)
+        require(type(value["number"]) is int and value["number"] == number)
+        for key in ("parent", "folder"):
+            validate_id(value[key])
+        require(value["parent"] == object_id(path.parent.stat()))
+        if last:
+            validate_token(value["predecessor"])
+            require(value["predecessor"] == pending_token(last.result))
+        else:
+            require(value["predecessor"] is None)
+        directory_name = value["directory"]
+        require(type(directory_name) is str)
+        if directory_name == legacy.name:
+            require(not adopted)
+            adopted = True
+        else:
+            suffix = directory_name.removeprefix(".anykeys-retired-")
+            require(suffix != directory_name and len(suffix) == 32
+                    and all(c in "0123456789abcdef" for c in suffix))
+        if value["previous"] is not None:
+            validate_token(value["previous"])
+        if value["marker"] is not None:
+            validate_fingerprint(value["marker"])
+        if value["operation"] == "publish":
+            validate_fingerprint(value["candidate"])
+            require(value["marker"])
+        else:
+            require(value["operation"] == "remove" and value["candidate"] is None and value["previous"])
+            require(value["marker"] or directory_name == legacy.name)
+        last = Generation(path, record, None)
+        if result in names:
+            names.remove(result)
+            done = evidence(path.with_name(result))
+            outcome = json.loads(done[2])
+            require(set(outcome) == {"version", "name", "number", "directory", "opening", "state",
+                                     "public", "contents", "transaction", "owner_id"})
+            validate_token(outcome["opening"])
+            require(outcome["opening"] == pending_token(record))
+            require(type(outcome["version"]) is int and outcome["version"] == 1)
+            require(type(outcome["number"]) is int and outcome["number"] == number)
+            require(outcome["name"] == path.name and outcome["directory"] == directory_name)
+            if outcome["public"] is not None:
+                validate_token(outcome["public"])
+            if outcome["transaction"] is not None:
+                validate_uuid(outcome["transaction"])
+                require(outcome["state"] == "removed" and path.name == "pending.json")
+            require(outcome["state"] in ("removed", "restored", "published", "conflict"))
+            if outcome["state"] == "removed":
+                require(not outcome["public"] and value["operation"] == "remove")
+            elif outcome["state"] == "published":
+                require(outcome["public"] and outcome["public"][::2] == value["candidate"])
+            elif outcome["state"] == "restored":
+                require((outcome["public"] or [])[::2] == (value["previous"] or [])[::2])
+            last = last._replace(result=done)
+        if directory_name == legacy.name:
+            check_folder(legacy, value)
+    require(not names)
+    if last:
+        check_folder(last.claim, last.header)
+        if last.result:
+            require(last.outcome["state"] != "conflict" and contents(last.claim) == last.outcome["contents"])
+        elif last.header["operation"] == "publish":
+            require(fingerprint(pending_record(last.claim / "intent")) == last.header["marker"])
+        elif last.header["marker"]:
+            marker = removal_name(last.claim.stat(), last.header["previous"][::2])
+            require(fingerprint(pending_record(last.claim / marker)) == last.header["marker"])
+    if legacy.name in entries and not adopted:
+        require(not last or last.result)
+        return last, legacy
+    return last, last.claim if last and not last.result else None
+
+
+def record_claim(path):
+    return generation(path)[1]
+
+
+def begin_generation(path, root, previous, candidate, marker):
+    last, opened = generation(path)
+    require(opened == (root.path if root.path == legacy_claim(path) else None))
+    number = last.header["number"] + 1 if last else 1
+    data = dict(version=1, name=path.name, number=number, directory=root.path.name,
+                operation="publish" if candidate else "remove", parent=object_id(os.fstat(root.parent)),
+                folder=object_id(root.info), previous=previous, candidate=candidate,
+                predecessor=pending_token(last.result) if last else None, marker=marker)
+    os.fsync(root.fd)
+    name = generation_prefix(path) + str(number) + "-open"
+    record = publish_evidence(path.with_name(name), data, root.parent, root.verify)
+    require(generation(path) == (Generation(path, record, None), root.path))
+
+
+def claim_handle(stack, path, claim, root=None):
+    if root is None:
+        parent = directory(path.parent)
+        stack.callback(os.close, parent)
+        folder = os.open(claim.name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, folder)
+        root = Created(stack, parent, claim, folder)
+    root.verify()
+    require(root.path == claim and root.is_dir and stat.S_IMODE(os.fstat(root.fd).st_mode) == 0o700)
+    last, opened = generation(path)
+    require(opened == claim)
+    if last and last.claim == claim:
+        require(last.header["folder"] == object_id(root.info))
+    root.verify()
+    return root
+
+
+def prepare_removal(path, expected, stack):
+    claim = legacy_claim(path)
+    parent = directory(claim.parent)
+    stack.callback(os.close, parent)
+    item, folder = prepare_directory(stack, parent, claim)
+    name = removal_name(item.info, fingerprint(expected))
+    fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder)
+    with os.fdopen(fd, "wb"):
+        os.fsync(fd)
+        marker = [os.fstat(fd).st_ino, hashlib.sha256(b"").hexdigest()]
+    item.verify()
+    require(os.listdir(folder) == [name])
+    begin_generation(path, item, pending_token(expected), None, marker)
+    return item
+
+
+def retire_claim(claim, previous, proof=None, check=None, witness=None, *, unmoved=False,
+                 conflict=False, destination=None, path=None, root=None):
+    # The directory stays where it was created, including on failure.
+    path = witness.path if witness else path
+    require(path)
+    with ExitStack() as stack:
+        item = claim_handle(stack, path, claim, root)
+        folder = item.fd
+        saved = Path(f"/proc/self/fd/{folder}/saved")
+        moved = previous is not None and not unmoved
+        if moved:
+            fd = os.open("saved", os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+            stack.callback(os.close, fd)
+        if not witness:
+            require(previous)
+            marker = removal_name(item.info, previous)
+            names = {"saved"} if moved else set()
+            if proof:
+                names.add(proof)
+            if not moved or marker in os.listdir(folder):
+                names.add(marker)
+                marker_info = removal_marker(folder, previous)
+
+        def verify():
+            item.verify()
+            if moved:
+                require(os.path.samestat(os.fstat(fd), saved.lstat()))
+                require(fingerprint(pending_record(saved)) == previous)
+            if not witness:
+                require(set(os.listdir(folder)) == names)
+                if marker in names:
+                    actual = removal_marker(folder, previous)
+                    require(os.path.samestat(marker_info, actual) and actual.st_ctime_ns == marker_info.st_ctime_ns)
+                if proof:
+                    require(os.path.samestat(os.fstat(fd), saved.with_name(proof).lstat()))
+            if check:
+                check(claim)
+
+        verify()
+        current = pending_record(path)
+        last, opened = generation(path)
+        require(opened == claim)
+        if not last or last.claim != claim:
+            # Legacy evidence was checked above, including the independent
+            # saved fingerprint or removal marker. Never adopt an empty dir.
+            old = pending_token(pending_record(saved) if moved else current)
+            begin_generation(path, item, witness.token if witness else old,
+                             witness.candidate if witness else None,
+                             fingerprint(witness.record) if witness else None)
+            last, opened = generation(path)
+        header = last.header
+        require(not last.result and opened == claim)
+        if witness:
+            require(witness.token == header["previous"] and witness.candidate == header["candidate"])
+        else:
+            require(header["previous"][::2] == previous)
+        state = "restored"
+        if conflict:
+            state = "conflict"
+        elif not witness and current is None:
+            state = "removed"
+        elif witness and fingerprint(current) == witness.candidate:
+            state = "published"
+        txid = destination.removeprefix(".pending-removed-") if destination else None
+        payload = dict(version=1, name=path.name, number=header["number"], directory=claim.name,
+                       opening=pending_token(last.opening), state=state, public=pending_token(current),
+                       contents=contents(claim), transaction=txid)
+        os.fsync(folder)
+        name = generation_prefix(path) + str(header["number"]) + "-result"
+        result = publish_evidence(path.with_name(name), payload, item.parent, verify)
+        require(generation(path) == (last._replace(result=result), None))
+        require(pending_record(path) == current)
+
+
+def move_saved(path, saved, witness=None, expected=None, root=None):
+    with ExitStack() as stack:
+        item = claim_handle(stack, path, saved.parent, witness.root if witness else root)
+        parent, folder = item.parent, item.fd
+        current = pending_record(path)
+        if witness:
+            require(object_id(os.fstat(parent)) == witness.intent["parent"])
+            require(object_id(os.fstat(folder)) == witness.intent["folder"])
+            if pending_token(current) != witness.token:
+                raise JournalConflict(path.name)
+        elif expected is not None:
+            require(current == expected)
+        else:
+            require(path.name == "pending.json" and pending_proof(saved.parent, current, source=path))
+        require(current is not None)
+        removing = not witness and saved.name == "saved"
+        if removing:
+            marker = removal_marker(folder, fingerprint(current))
+        fd = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, fd)
+        source = Created(stack, parent, path, fd)
+        require(not source.is_dir and source.info.st_ino == current[0] and source.info.st_ctime_ns == current[1])
+        source.sha = fingerprint(current)[1]
+        try:
+            capture_name(source, saved.name, folder)
+            source.parent, source.path = folder, saved
+            source.verify()
+            if removing:
+                require(os.path.samestat(marker, removal_marker(folder, fingerprint(current))))
+        except (ValueError, FileExistsError) as error:
+            raise JournalConflict(path.name) from error
+
+
+def object_id(info):
+    return [info.st_dev, info.st_ino]
+
+
+def link_saved(saved, path, previous, root=None):
+    with ExitStack() as stack:
+        if root:
+            root.verify()
+            require({saved.parent, path.parent} <= {root.path, root.path.parent})
+            folder = root.fd if saved.parent == root.path else root.parent
+            parent = root.fd if path.parent == root.path else root.parent
+        else:
+            folder = directory(saved.parent)
+            stack.callback(os.close, folder)
+            parent = directory(path.parent)
+            stack.callback(os.close, parent)
+        fd = os.open(saved.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+        stack.callback(os.close, fd)
+        item = Created(stack, folder, saved, fd)
+        require(not item.is_dir and item.info.st_ino == previous[0])
+        item.sha = previous[1]
+        item.link(parent, path.name)
+        if root:
+            root.verify()
+        os.fsync(parent)
+        item.verify()
+        require(file_id(path) == object_id(item.info))
+        require(fingerprint(pending_record(path)) == previous)
+
+
+class RecordClaim:
+    """A pinned source and a recoverable, exclusive claim on a public name."""
+
+    def __init__(self, path, claim, intent, record):
+        self.path, self.claim = path, claim
+        self.intent, self.record = intent, record
+        self.root = None
+        self.marker = path.with_name(".pending-intent") if path.name == "pending.json" else None
+        self.retired = claim if claim.name.startswith(".anykeys-retired-") else claim.with_name(retirement_name(intent["folder"]))
+        self.saved = claim / "saved"
+        self.candidate = intent["candidate"]
+        self.token = intent["previous"]
+        self.previous = self.token[::2] if self.token else None
+        self.stage = path.with_name(intent["stage"])
+        require(self.stage.name.startswith(".anykeys-stage-") and self.stage != path)
+        self.isolated = path.with_name(retirement_name([intent["parent"][0], self.candidate[0]]))
+
+    @classmethod
+    def prepare(cls, path, claim, item, expected):
+        # Assemble the complete claim off to the side. No public object has
+        # moved if writing the intent or pinning the candidate fails.
+        with ExitStack() as stack:
+            parent = item.parent
+            root, folder = prepare_directory(item.stack, parent, claim)
+            temporary = root.path
+            intent = dict(path=path.name, parent=object_id(os.fstat(parent)),
+                          folder=object_id(root.info), stage=item.path.name,
+                          candidate=[item.info.st_ino, item.sha], previous=pending_token(expected))
+            payload = journal_bytes(intent)
+            fd = os.open("intent", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+            with os.fdopen(fd, "wb") as stream:
+                proof = Created(stack, folder, temporary / "intent", fd)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(fd)
+            proof.sha = hashlib.sha256(payload).hexdigest()
+            proof.verify()
+            record = pending_record(proof.path)
+            require(record[0] == proof.info.st_ino and record[2] == payload)
+            result = cls(path, temporary, intent, record)
+            result.root = root
+            item.pin(folder, "candidate")
+            proof.link(folder, result.seal())
+            result.refresh_intent(temporary)
+            # From here the sealed claim owns the stage. Even a failed
+            # directory fsync must leave it in place, not retire it under
+            # a generation-specific name before the opening exists.
+            item.retained = True
+            item.retirement = result.isolated.name
+            root.verify()
+            os.fsync(folder)
+            begin_generation(path, root, result.token, result.candidate, fingerprint(result.record))
+            claim = temporary
+            if result.marker:
+                proof.path = claim / "intent"
+                proof.link(parent, result.marker.name)
+                result.refresh_intent(claim)
+            os.fsync(parent)
+            result.verify(claim, False)
+            if result.marker:
+                pending_confirmation(path, expected, successor=True)
+                result.verify(claim, False)
+            return result
+
+    @classmethod
+    def read(cls, path, claim, marker=None):
+        record = pending_record(marker or claim / "intent")
+        if record is None:
+            return None
+        intent = json.loads(record[2])
+        require(isinstance(intent, dict) and set(intent) ==
+                {"path", "parent", "folder", "stage", "candidate", "previous"})
+        require(intent["path"] == path.name and isinstance(intent["stage"], str))
+        for key in ("parent", "folder"):
+            validate_id(intent[key])
+        validate_fingerprint(intent["candidate"])
+        if intent["previous"] is not None:
+            validate_token(intent["previous"])
+        require(Path(intent["stage"]).name == intent["stage"])
+        if marker:
+            # Confirmation can be read during handover to the next generation.
+            folder = claim.with_name(retirement_name(intent["folder"]))
+            for entry in path.parent.glob(".anykeys-retired-*"):
+                info = entry.lstat()
+                if stat.S_ISDIR(info.st_mode) and object_id(info) == intent["folder"]:
+                    folder = entry
+                    break
+            if os.path.lexists(claim) and object_id(claim.lstat()) == intent["folder"]:
+                folder = claim
+            claim = folder
+        return cls(path, claim, intent, record)
+
+    def seal(self):
+        # Independent name binds the intent to its inode and bytes, including
+        # across crashes. This cannot authenticate a coordinated rewrite.
+        return "intent-%d-%s" % tuple(fingerprint(self.record))
+
+    def refresh_intent(self, folder):
+        current = pending_record(folder / "intent")
+        require(current and current[::2] == self.record[::2])
+        self.record = current
+
+    def verify(self, folder, moved, marked=True):
+        info = folder.lstat()
+        require(stat.S_ISDIR(info.st_mode) and not info.st_mode & 0o077 and info.st_uid == os.getuid())
+        require(object_id(info) == self.intent["folder"])
+        parent = directory(self.path.parent)
+        try:
+            require(object_id(os.fstat(parent)) == self.intent["parent"])
+        finally:
+            os.close(parent)
+        require(pending_record(folder / "intent") == self.record)
+        if marked and self.marker:
+            require(pending_record(self.marker) == self.record)
+        require(pending_record(folder / self.seal()) == self.record)
+        names = {"candidate", "intent", self.seal()}
+        if moved:
+            names.add("saved")
+            require(self.previous and fingerprint(pending_record(folder / "saved")) == self.previous)
+            if self.marker:
+                proof = pending_proof(folder, pending_record(folder / "saved"))
+                if proof:
+                    names.add(proof)
+        require(set(os.listdir(folder)) == names)
+        pin = pending_record(folder / "candidate")
+        require(fingerprint(pin) == self.candidate)
+        stage = pending_record(self.stage)
+        isolated = pending_record(self.isolated)
+        require((stage, isolated) in ((pin, None), (None, pin)))
+        require(file_id(folder / "candidate")[0] == self.intent["parent"][0])
+
+    def finish(self, snapshot, item=None, receipt=None):
+        with ExitStack() as stack:
+            root = claim_handle(stack, self.path, self.claim, self.root)
+            last, _ = generation(self.path)
+            if last and last.claim == self.claim:
+                require(last.header["previous"] == self.token and last.header["candidate"] == self.candidate)
+            return self.complete(snapshot, root, item, receipt)
+
+    def complete(self, snapshot, root, item, receipt):
+        # A previous link or rename can change ctime. Only relax the token
+        # comparison across that specific operation, then pin the new snapshot.
+        moved = pending_record(self.saved) is not None
+        self.verify(self.claim, moved)
+        require(pending_record(self.path) == snapshot)
+        published = fingerprint(snapshot) == self.candidate
+        if moved:
+            if snapshot is None:
+                link_saved(self.saved, self.path, self.previous, root)
+                snapshot = pending_record(self.path)
+            require(published or snapshot == pending_record(self.saved))
+            if self.marker:
+                require(pending_proof(self.claim, pending_record(self.saved), create=not published, root=root))
+                if not published:
+                    snapshot = pending_record(self.path)
+                    require(snapshot == pending_record(self.saved))
+        else:
+            require((published and self.previous is None) or pending_token(snapshot) == self.token)
+        if published:
+            require(snapshot == pending_record(self.claim / "candidate"))
+        if item is not None:
+            item.remove()
+        elif pending_record(self.stage) is not None:
+            with ExitStack() as stack:
+                parent = directory(self.path.parent)
+                stack.callback(os.close, parent)
+                fd = os.open(self.stage.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+                stack.callback(os.close, fd)
+                source = Created(stack, parent, self.stage, fd)
+                require(object_id(source.info) == [self.intent["parent"][0], self.candidate[0]])
+                source.sha = self.candidate[1]
+                source.retirement = self.isolated.name
+                source.remove()
+        if published:
+            snapshot = pending_record(self.path)
+            require(fingerprint(snapshot) == self.candidate)
+
+        def verify(folder):
+            self.verify(folder, moved)
+            if moved and self.marker:
+                require(pending_proof(folder, pending_record(folder / "saved")))
+            require(pending_record(self.path) == snapshot)
+
+        if self.marker:
+            # Before the claim leaves its discoverable location, make loss
+            # of the other name distinguishable from a legacy unmarked file.
+            self.pin_marker(self.claim)
+        retire_claim(self.claim, self.previous if moved else None, None, verify, self, root=root)
+        self.retired = self.claim
+        if receipt is not None:
+            require(self.marker and published)
+            self.finish_marker(snapshot)
+            receipt.append(self)
+        elif self.marker:
+            self.confirm_marker(snapshot)
+        else:
+            require(pending_record(self.path) == snapshot)
+        return snapshot
+
+    def confirmation_name(self, snapshot):
+        outcome = [self.intent["parent"], self.intent["folder"], fingerprint(self.record),
+                   fingerprint(snapshot), fingerprint(snapshot) == self.candidate]
+        stamp = snapshot[1] if snapshot else 0
+        return ".pending-confirmed-%x-%s" % (stamp, hashlib.sha256(journal_bytes(outcome)).hexdigest())
+
+    def finish_marker(self, snapshot, *, successor=False):
+        # A crash after retiring the directory leaves this second name.
+        # Never infer success from the disappearance of .pending-claim.
+        saved = pending_record(self.retired / "saved")
+        self.verify(self.retired, saved is not None)
+        require(successor or record_claim(self.path) is None)
+        require(pending_record(self.path) == snapshot)
+        if saved:
+            require(pending_proof(self.retired, saved))
+        if fingerprint(snapshot) == self.candidate:
+            require(snapshot == pending_record(self.retired / "candidate"))
+            require(bool(saved) == bool(self.previous))
+        else:
+            require(snapshot == saved if saved else pending_token(snapshot) == self.token)
+
+    def pin_marker(self, folder):
+        proof = self.path.with_name(".pending-proof")
+        if not os.path.lexists(proof):
+            link_saved(self.marker, proof, fingerprint(self.record))
+            self.refresh_intent(folder)
+            parent = directory(self.path.parent)
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
+        require(pending_record(proof) == self.record)
+        return proof
+
+    def confirm_marker(self, snapshot):
+        # Keep the discoverable intent through the last comparison. The same
+        # boundary applies when resuming an already retired claim.
+        self.finish_marker(snapshot)
+        proof = self.pin_marker(self.retired)
+        require(pending_record(self.path) == snapshot)
+        with ExitStack() as stack:
+            parent = directory(self.path.parent)
+            stack.callback(os.close, parent)
+            fd = os.open(self.marker.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            marker = Created(stack, parent, self.marker, fd)
+            require(marker.info.st_ino == self.record[0])
+            marker.sha = hashlib.sha256(self.record[2]).hexdigest()
+            marker.retirement = self.confirmation_name(snapshot)
+            require(pending_record(proof) == self.record)
+            self.finish_marker(snapshot)
+            os.fsync(parent)
+            try:
+                marker.remove()
+                self.refresh_intent(self.retired)
+                require(not os.path.lexists(self.marker))
+                self.marker = self.path.with_name(marker.retirement)
+                self.finish_marker(snapshot)
+                require(pending_record(proof) == self.record)
+                os.fsync(parent)
+            except BaseException:
+                # The confirmed position remains discoverable even if this
+                # optional compensation cannot be written (e.g. ENOSPC).
+                try:
+                    if not os.path.lexists(marker.path):
+                        marker.verify(marker.retirement)
+                        reverse = Created(stack, parent, self.path.with_name(marker.retirement), marker.fd)
+                        reverse.sha = marker.sha
+                        capture_name(reverse, marker.path.name)
+                except (OSError, ValueError):
+                    pass
+                raise
+
+
+def pending_confirmation(path, snapshot, *, successor=False, restored=False):
+    names = [name for name in os.listdir(path.parent) if name.startswith(".pending-confirmed-")]
+    proof = path.with_name(".pending-proof")
+    if not names:
+        require(not os.path.lexists(proof) or os.path.lexists(path.with_name(".pending-intent")))
+        return
+    require(len(names) == 1)
+    marker = path.with_name(names[0])
+    claim = path.with_name(".pending-claim")
+    witness = RecordClaim.read(path, claim, marker)
+    require(witness is not None)
+    witness.marker = marker
+    expected = witness.confirmation_name(snapshot)
+    # Legacy recovery can legitimately relink the original saved inode.
+    if restored:
+        require(marker.name.rsplit("-", 1)[1] == expected.rsplit("-", 1)[1])
+    else:
+        require(marker.name == expected)
+    witness.finish_marker(snapshot, successor=successor)
+    if not successor:
+        require(pending_record(proof) == witness.record)
+        return
+    # The next fully prepared claim now protects the same public token.
+    # Retire the old generation only while that successor is discoverable.
+    with ExitStack() as stack:
+        parent = directory(path.parent)
+        stack.callback(os.close, parent)
+        for previous in (proof, marker):
+            if previous == proof and not os.path.lexists(previous):
+                continue  # Interrupted handover after moving proof.
+            require(pending_record(previous) == witness.record)
+            fd = os.open(previous.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            item = Created(stack, parent, previous, fd)
+            require(item.info.st_ino == witness.record[0])
+            item.sha = fingerprint(witness.record)[1]
+            item.remove()
+            witness.refresh_intent(witness.retired)
+            require(pending_record(path) == snapshot)
+        os.fsync(parent)
+
+
+def publish_record(path, data, item, *, pending=False, receipt=None):
+    expected = data.expected
+    candidate = [item.info.st_ino, item.sha] if item else None
+    claim = legacy_claim(path)
+    if pending_record(path) != expected or record_claim(path):
+        raise JournalConflict(path.name)
+    if data.before:
+        data.before(candidate)
+    if pending_record(path) != expected:
+        raise JournalConflict(path.name)
+    if item is None:
+        # Removing active has no candidate. Older claims only contain saved.
+        def absent(_):
+            require(pending_record(path) is None)
+            if data.validate:
+                data.validate()
+
+        if data.validate:
+            data.validate()
+        with ExitStack() as stack:
+            root = prepare_removal(path, expected, stack)
+            claim = root.path
+            saved = claim / "saved"
+            try:
+                move_saved(path, saved, None, expected, root)
+                retire_claim(claim, fingerprint(expected), None, absent, path=path, root=root)
+            except BaseException:
+                try:
+                    if not os.path.lexists(path) and os.path.lexists(saved) and record_claim(path) == claim:
+                        link_saved(saved, path, fingerprint(expected), root)
+                except (ValueError, OSError):
+                    pass
+                raise
+        require(pending_record(path) is None)
+        return
+
+    try:
+        witness = RecordClaim.prepare(path, claim, item, expected)
+        claim, saved = witness.claim, witness.saved
+    except (ValueError, FileExistsError) as error:
+        raise JournalConflict(path.name) from error
+
+    def complete(success):
+        try:
+            actual = pending_record(path)
+            if success:
+                require(fingerprint(actual) == candidate)
+            moved = pending_record(saved) is not None
+            witness.verify(claim, moved)
+            if fingerprint(actual) == candidate:
+                require(actual == pending_record(claim / "candidate") and bool(expected) == moved)
+                if pending and moved:
+                    require(pending_proof(claim, pending_record(saved)))
+                data.linked = actual
+            final = witness.finish(actual, item, receipt if success else None)
+            if data.linked:
+                require(final and final[::2] == data.linked[::2])
+                data.result = final
+            elif moved:
+                require(fingerprint(final) == fingerprint(expected))
+                data.restored = final
+        except (OSError, ValueError) as error:
+            data.uncertain = True
+            if isinstance(error, ValueError):
+                raise JournalConflict(path.name) from error
+            raise
+
+    try:
+        if pending_record(path) != expected:
+            raise JournalConflict(path.name)
+        if expected:
+            move_saved(path, saved, witness)
+            if fingerprint(pending_record(saved)) != fingerprint(expected):
+                raise JournalConflict(path.name)
+            if pending:
+                pending_proof(claim, expected, create=True, root=witness.root)
+        if data.validate:
+            data.validate()
+        witness.verify(claim, bool(expected))
+        item.link(item.parent, path.name)
+    except BaseException as error:
+        # Even a raising linkat may have installed the candidate. Keep the
+        # original exception and leave indeterminate outcomes recoverable.
+        try:
+            complete(False)
+        except (ValueError, OSError):
+            pass
+        if isinstance(error, FileExistsError):
+            raise JournalConflict(path.name) from error
+        raise
+    complete(True)
+    if not data.result:
+        raise JournalConflict(path.name)
+    return data.result
+
+
+def freeze_owner(state):
+    unit = state.get("frozen")
+    if unit is None:
+        return None
+    require(unit == "anykeys-tray.service")
+    original = state["original"][unit]
+    require(needs_freeze(unit, original))
+    require(type(original.get("pid")) is int and type(original.get("start")) is int and isinstance(original.get("group"), str))
+    image = original.get("image")
+    require(isinstance(image, list) and len(image) == 2 and all(type(n) is int for n in image))
+    return dict(unit=unit, **{key: original[key] for key in ("pid", "start", "group", "image", "sha")})
+
+
+def verify_freeze(saved, snapshot):
+    state = saved["state"]
+    if "freeze_version" in saved or "freeze_owner" in saved:
+        require(type(saved.get("freeze_version")) is int and saved["freeze_version"] == 1)
+        require("freeze_owner" in saved and json.dumps(saved["freeze_owner"], sort_keys=True)
+                == json.dumps(freeze_owner(state), sort_keys=True))
+        return
+    # A legacy intermediate rollback may have lost its only freeze marker.
+    tray = "anykeys-tray.service"
+    if (state["step"] == "environment restored" or state["step"].startswith(("restoring ", "restored "))):
+        if tray in state["original"] and needs_freeze(tray, state["original"][tray]):
+            require(snapshot and saved["candidate"] == fingerprint(snapshot)
+                    and snapshot[2] == journal_bytes(state))
+
+
+def journal_bytes(state):
+    return json.dumps(state).encode("ascii")
+
+
+def validate_login(login):
+    require(isinstance(login, dict) and set(login) == {"uid", "session", "boot", "start"})
+    require(type(login["uid"]) is int and login["uid"] == os.getuid())
+    require(type(login["start"]) is int and login["start"] > 0)
+    sid = login["session"]
+    require(isinstance(sid, str) and sid.isascii() and sid.isalnum())
+    validate_uuid(login["boot"])
+
+
+def validate_token(token):
+    require(type(token) is list and len(token) == 3)
+    require(all(type(n) is int and n > 0 for n in token[:2]))
+    require(isinstance(token[2], str) and len(token[2]) == 64
+            and all(c in "0123456789abcdef" for c in token[2]))
+
+
+def rollback_progress(state, version=3):
+    result = dict(imported=state["imported"], attempts=state["attempts"],
+                  completed=state.get("completed", []))
+    if version >= 2:
+        # Bind names, absent values, ordered destinations and file identities
+        # without storing a second copy of the manager environment.
+        inputs = json.dumps([state["environment"], state["moves"]], sort_keys=True)
+        result["inputs_sha256"] = hashlib.sha256(inputs.encode()).hexdigest()
+    if version == 3:
+        # Detect inconsistent records, not coordinated rewrites by their owner.
+        result["state_sha256"] = hashlib.sha256(journal_bytes(state)).hexdigest()
+    return result
+
+
+def verify_progress(saved, snapshot):
+    state = saved["state"]
+    validate_login(state["login"])
+    require(type(saved["conflict"]) is bool)
+    candidate = saved["candidate"]
+    payload = journal_bytes(state)
+    if candidate is None:
+        require(saved["conflict"] and saved.get("progress_version") == 3)
+    else:
+        require(not saved["conflict"] and isinstance(candidate, list) and len(candidate) == 2)
+        require(type(candidate[0]) is int and candidate[0] > 0)
+        require(candidate[1] == hashlib.sha256(payload).hexdigest())
+    published = snapshot is not None and candidate == fingerprint(snapshot) and snapshot[2] == payload
+    if state["step"] == "prepared" and snapshot and not published:
+        # This is the first checkpoint. Its predecessor can only be the
+        # terminal journal of a different transaction, never this same id
+        # relabelled as previous by a replacement envelope.
+        prior = json.loads(snapshot[2])
+        require(isinstance(prior, dict) and prior.get("step") in ("restored", "committed"))
+        validate_uuid(prior.get("id"))
+        require(prior["id"] != state["id"])
+    if "commit_token" in saved:
+        validate_token(saved["commit_token"])
+        require(published and state["step"] == "committed" and saved["commit_token"] == pending_token(snapshot))
+    if "cleanup_version" in state:
+        require(type(state["cleanup_version"]) is int and state["cleanup_version"] == 1)
+        validate_token(state["active_token"])
+        validate_token(state["pending"])
+    require(type(state["imported"]) is bool)
+    require(isinstance(state.get("environment"), dict) and isinstance(state.get("moves"), list))
+    if "progress_version" in saved or "progress" in saved:
+        version = saved.get("progress_version")
+        require(type(version) is int and version in (1, 2, 3))
+        progress = saved.get("progress")
+        require(isinstance(progress, dict) and progress.get("imported") is state["imported"])
+        require(json.dumps(progress, sort_keys=True) == json.dumps(rollback_progress(state, version), sort_keys=True))
+        if version >= 2:
+            return published
+    # Older records lack independent evidence for moves and the environment.
+    # Only prepared precedes every possible side effect.
+    if state["step"] != "prepared":
+        require(published)
+    return published
+
+
+def save_owner(tx, value, candidate, active=...):
+    if tx.private:
+        info = tx.private.parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and tx["directory"] == [info.st_dev, info.st_ino])
+        record = dict(state=value, previous=fingerprint(tx.snapshot),
+                      freeze_version=1, freeze_owner=freeze_owner(value),
+                      progress_version=3, progress=rollback_progress(value),
+                      candidate=candidate, conflict=tx.conflict,
+                      untouched=tx.get("step") == "prepared" and value["step"] == "restored",
+                      active_previous=fingerprint(tx.active),
+                      active=fingerprint(tx.active) if active is ... else active)
+        store_owner(tx, record)
+
+
+def check_owner(tx):
+    if (not tx.owner or pending_record(tx.private) != tx.owner
+            or record_claim(tx.private)):
+        raise JournalConflict("private recovery changed")
+    return json.loads(tx.owner[2])
+
+
+def store_owner(tx, record):
+    if getattr(tx, "preparing", None):
+        record = InitialOwner(record)
+        record.cleanup = tx.preparing
+    else:
+        record = Publication(record, tx.owner)
+    try:
+        _write_private(tx.private, record)
+    finally:
+        if isinstance(record, Publication):
+            # A failed link can still have changed ctime by displacing and
+            # restoring the previous owner. Accept only the verified result.
+            tx.owner = record.result or record.restored or tx.owner
+    if isinstance(record, InitialOwner):
+        tx.owner = record.result
+    check_owner(tx)
+
+
+_write_private = write
+
+
+def checkpoint(journal, tx, step):
+    value = dict(tx, step=step)
+    if step == "committed" and tx.get("pending"):
+        value["cleanup_version"] = 1
+    if tx.conflict:
+        save_owner(tx, value, None)
+        tx["step"] = step
+        return
+
+    def before(candidate):
+        if step == "committed" and tx.guard:
+            tx.guard()
+        save_owner(tx, value, candidate)
+
+    def validate():
+        check_successor(journal.parent, tx)
+        if tx.private:
+            check_owner(tx)
+        if step == "committed" and tx.guard:
+            tx.guard()
+        if step == "prepared" and getattr(tx, "preparing", None):
+            tx.preparing.root.verify()
+            for item in tx.preparing.files:
+                item.verify()
+
+    data = Publication(value, tx.snapshot, before, validate)
+    try:
+        tx.check(journal)
+        write(journal, data)
+        if tx.private:
+            check_owner(tx)
+    except JournalConflict:
+        tx.conflict = True
+        raise
+    finally:
+        if data.uncertain:
+            tx.conflict = True
+            if step == "committed":
+                tx.commit_uncertain = True
+        if data.result:
+            tx.snapshot = data.result
+            tx.update(value)
+            tx.confirmed = json.loads(tx.snapshot[2])
+    tx.check(journal)
+
+
+def progress(journal, tx, step, errors):
+    try:
+        checkpoint(journal, tx, step)
+    except (OSError, ValueError) as error:
+        errors.append(f"{step}: {error}")
+
+
+def retirement_name(identity):
+    return ".anykeys-retired-%x-%x" % tuple(identity)
+
+
+def recovery_resource(tx, path, identity):
+    # Only terminal cleanup and untouched preparation can have retired files.
+    # Callers still authenticate the inode and content at the selected name.
+    if tx.private and tx["step"] in ("prepared", "committed", "restored"):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return path.with_name(retirement_name(identity))
+    return path
+
+
+def deferred_path():
+    return Path.home() / ".local/state/anykeys/pending.json"
+
+
+def cleanup_payload(runtime, tx, snapshot):
+    require(tx["step"] == "committed" and journal_bytes(tx) == snapshot[2])
+    require(type(tx["cleanup_version"]) is int and tx["cleanup_version"] == 1)
+    validate_uuid(tx["id"])
+    validate_login(tx["login"])
+    validate_token(tx["active_token"])
+    validate_token(tx["pending"])
+    parent = object_id(runtime.lstat())
+    return dict(version=1, transaction=tx["id"], login=tx["login"], parent=parent,
+                committed=[parent[0], *pending_token(snapshot)],
+                active=[parent[0], *tx["active_token"]],
+                pending=[deferred_path().parent.stat().st_dev, *tx["pending"]])
+
+
+def removed_claim(path, tx):
+    return path.with_name(".pending-removed-" + tx["id"])
+
+
+def check_removal(path, tx):
+    last, opened = generation(path)
+    require(not os.path.lexists(path) and not opened)
+    claim = removed_claim(path, tx)
+    if last:
+        require(last.result and last.outcome["state"] == "removed" and last.outcome["transaction"] == tx["id"])
+        claim = last.claim
+    require(not claim.is_symlink() and claim.is_dir() and claim.stat().st_uid == os.getuid())
+    saved = pending_record(claim / "saved")
+    require(saved and fingerprint(saved) == tx["pending"][::2])
+    proof = pending_proof(claim, saved)
+    marker = removal_name(claim.stat(), fingerprint(saved))
+    require(proof and set(os.listdir(claim)) == {proof, "saved", marker})
+    folder = directory(claim)
+    try:
+        removal_marker(folder, fingerprint(saved))
+    finally:
+        os.close(folder)
+
+
+def handoff_paths(runtime, source):
+    validate_uuid(source)
+    return runtime / (".anykeys-handoff-" + source), runtime / (".anykeys-prior-" + source)
+
+
+def handoff_record(runtime, source):
+    """The predecessor proves a cleanup obligation, never readiness in a new login."""
+    path, archived = handoff_paths(runtime, source)
+    record = evidence(path)
+    data = json.loads(record[2])
+    require(set(data) == {"version", "parent", "source", "previous", "target", "successor", "journal",
+                          "active", "original", "pending", "receipt", "state", "owner_id"})
+    require(type(data["version"]) is int and data["version"] == 1 and data["source"] == source)
+    validate_uuid(data["successor"])
+    require(data["successor"] != source)
+    old, new = data["previous"], data["target"]
+    for login in (old, new):
+        validate_login(login)
+    require(old["boot"] == new["boot"] and old["start"] < new["start"])
+    validate_id(data["parent"])
+    require(data["parent"] == object_id(runtime.lstat()))
+    for key in ("journal", "active", "original", "receipt"):
+        validate_token(data[key])
+    if data["pending"] is not None:
+        require(data["state"] in ("removing", "published", "legacy", "restored"))
+        validate_token(data["pending"])
+        require(data["pending"][::2] == data["original"][::2])
+    else:
+        require(data["state"] == "removed")
+    prior = pending_record(archived)
+    if prior:
+        require(fingerprint(prior) == data["receipt"][::2])
+    else:
+        prior = pending_record(runtime / ".anykeys-cleanup")
+        require(pending_token(prior) == data["receipt"])
+    original = json.loads(prior[2])
+    require(original["transaction"] == source and original["login"] == old
+            and original["committed"][1:] == data["journal"] and original["active"][1:] == data["active"]
+            and original["pending"][1:] == data["original"])
+    return data, record
+
+
+def check_successor(runtime, tx):
+    if "predecessor" not in tx:
+        require("handoff" not in tx and "handoff_retry" not in tx)
+        return
+    data, record = handoff_record(runtime, tx["predecessor"])
+    validate_token(tx["handoff"])
+    require(pending_token(record) == tx["handoff"] and data["target"] == tx["login"])
+    validate_uuid(tx["id"])
+    if "handoff_retry" in tx:
+        validate_token(tx["handoff_retry"])
+        retry = evidence(runtime / (".anykeys-retry-" + tx["id"]))
+        require(pending_token(retry) == tx["handoff_retry"] and tx["id"] != data["successor"])
+        expected = dict(version=1, handoff=tx["handoff"], reserved=data["successor"],
+                        attempt=tx["id"], owner_id=[data["parent"][0], retry[0]])
+        require(retry[2] == journal_bytes(expected))
+    else:
+        require(data["successor"] == tx["id"])
+    require(pending_record(handoff_paths(runtime, data["source"])[1]))
+    if tx.get("step") == "committed":
+        require(tx["pending"] == data["pending"])
+
+
+def prepare_handoff(runtime, prior, receipt, verified, identity):
+    # All checks are local to the same user's runtime. No processes, handles
+    # or manager environment from the old login are carried forward.
+    pending = deferred_path()
+    path, archived = handoff_paths(runtime, prior["id"])
+    snapshot = prior.snapshot
+    current = verified.check(pending)
+    active = pending_record(runtime / "anykeys-active.json")
+    require(active and pending_token(active) == prior["active_token"])
+    live = json.loads(active[2])
+    require(live["transaction"] == prior["id"] and live["login"] == prior["login"])
+    validate_login(live["login"])
+    require(prior["step"] == "committed" and not owner_record(runtime))
+    require(identity["boot"] == prior["login"]["boot"] and identity["start"] > prior["login"]["start"])
+    if current:
+        require(new_login(json.loads(current[2]), identity))
+    else:
+        check_removal(pending, prior)
+
+    def verify():
+        confirm_login(identity)
+        prior.check(runtime / "anykeys-transaction.json")
+        require(pending_record(runtime / "anykeys-active.json") == active)
+        verified.check(pending)
+        require(cleanup_receipt(runtime, snapshot) == receipt)
+
+    verify()
+    with ExitStack() as stack:
+        parent = directory(runtime)
+        stack.callback(os.close, parent)
+        if not os.path.lexists(path):
+            payload = dict(version=1, parent=object_id(os.fstat(parent)), source=prior["id"],
+                           previous=prior["login"], target=identity, successor=str(uuid.uuid4()),
+                           journal=pending_token(snapshot), active=prior["active_token"],
+                           original=prior["pending"], pending=pending_token(current),
+                           receipt=pending_token(receipt), state=verified.state)
+            publish_evidence(path, payload, parent, verify)
+        data, mark = handoff_record(runtime, prior["id"])
+        require(data["target"] == identity and data["previous"] == prior["login"]
+                and data["journal"] == pending_token(snapshot) and data["active"] == prior["active_token"]
+                and data["original"] == prior["pending"] and data["pending"] == pending_token(current))
+        require(data["state"] == verified.state or
+                (data["state"] == "removing" and verified.state == "restored"))
+        if verified.state == "removing":
+            require(verified.transaction == prior["id"])
+            claim = record_claim(pending)
+            proof = pending_proof(claim, current)
+            require(proof)
+            retire_claim(claim, fingerprint(current), proof,
+                         lambda _: require(pending_record(pending) == current), path=pending)
+            verified = pending_result(pending, current)
+        verify()
+        if not os.path.lexists(archived):
+            original = runtime / ".anykeys-cleanup"
+            fd = os.open(original.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, fd)
+            item = Created(stack, parent, original, fd)
+            require((item.info.st_ino, item.info.st_ctime_ns) == receipt[:2])
+            item.sha = fingerprint(receipt)[1]
+            item.retirement = archived.name
+            item.remove()
+            os.fsync(parent)
+            item.verify(archived.name)
+            receipt = pending_record(archived)
+        verify()
+        require(handoff_record(runtime, prior["id"]) == (data, mark))
+    return verified, (data, mark)
+
+
+def cleanup_receipt(runtime, snapshot, *, private=False):
+    # The receipt is self-identifying and binds all three original tokens.
+    # This detects inconsistent changes, not a rewrite of all user evidence.
+    path = runtime / ".anykeys-cleanup"
+    try:
+        record = pending_record(path)
+        transfer = None
+        if snapshot and (record or not private):
+            value = json.loads(snapshot[2])
+            if isinstance(value, dict) and value.get("cleanup_version"):
+                intent, archive = handoff_paths(runtime, value["id"])
+                if os.path.lexists(intent) or os.path.lexists(archive):
+                    transfer, _ = handoff_record(runtime, value["id"])
+                    require(transfer["previous"] == value["login"] and transfer["original"] == value["pending"]
+                            and transfer["journal"] == pending_token(snapshot) and transfer["active"] == value["active_token"])
+                    if os.path.lexists(archive):
+                        require(not record)
+                        path = archive
+                        record = pending_record(path)
+        if not record and private:
+            return None  # The private candidate still has to be authenticated.
+        if not record and not snapshot:
+            # Missing journals are not an empty runtime if a completed
+            # publication still names one. A live receipt instead follows
+            # the conflict path below so pending can be safely relinked.
+            confirmed_generation(runtime / "anykeys-transaction.json", None)
+            # A completed receipt outlives the final rename. Losing the
+            # journal at this boundary cannot authorize a fresh activation.
+            with os.scandir(runtime) as entries:
+                require(not any(entry.name.startswith(".anykeys-cleaned-") for entry in entries))
+            return None
+        tx = json.loads(snapshot[2]) if snapshot else None
+        if not record and (not isinstance(tx, dict) or "cleanup_version" not in tx):
+            return None
+        require(snapshot and pending_record(runtime / "anykeys-transaction.json") == snapshot)
+        payload = cleanup_payload(runtime, tx, snapshot)
+        completed = runtime / (".anykeys-cleaned-" + tx["id"])
+        done = pending_record(completed)
+        require(bool(record) != bool(done))
+        proof = record or done
+        payload["owner_id"] = [payload["parent"][0], proof[0]]
+        # Byte equality also rejects bool and floating point aliases for ints.
+        require(journal_bytes(payload) == proof[2])
+        active = pending_record(runtime / "anykeys-active.json")
+        require(active and pending_token(active) == tx["active_token"])
+        pending = deferred_path()
+        if record:
+            claim = record_claim(pending)
+            current = pending_record(pending)
+            if transfer:
+                require(pending_token(current) == transfer["pending"])
+            if claim:
+                require(not claim.is_symlink() and claim.is_dir())
+                saved = pending_record(claim / "saved")
+                if saved or pending_token(current) != tx["pending"]:
+                    original = saved or current
+                    require(original and fingerprint(original) == tx["pending"][::2])
+                    require(not current or current == original)
+                    require(pending_proof(claim, original, source=None if saved else pending))
+            elif current is None:
+                check_removal(pending, tx)
+            else:
+                require(pending_token(current) == (transfer["pending"] if transfer else tx["pending"]))
+            require(pending_record(path) == record)
+            return record
+        if not os.path.lexists(pending):
+            check_removal(pending, tx)
+        require(pending_record(completed) == done)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise JournalConflict("invalid cleanup receipt") from error
+
+
+def ensure_cleanup(runtime, tx):
+    journal = runtime / "anykeys-transaction.json"
+    tx.check(journal)
+    intent = check_owner(tx)
+    require(verify_progress(intent, tx.snapshot) and intent["state"] == tx)
+    payload = cleanup_payload(runtime, tx, tx.snapshot)
+    require(pending_token(pending_record(deferred_path())) == tx["pending"])
+    require(pending_token(pending_record(runtime / "anykeys-active.json")) == tx["active_token"])
+    # Persist the exact public ctime before handing ownership to the runtime.
+    if "commit_token" not in intent:
+        intent["commit_token"] = pending_token(tx.snapshot)
+        store_owner(tx, intent)
+    tx.check(journal)
+    require(verify_progress(check_owner(tx), tx.snapshot))
+    path = runtime / ".anykeys-cleanup"
+    if not os.path.lexists(path):
+        require(not os.path.lexists(runtime / (".anykeys-cleaned-" + tx["id"])))
+        write(path, Cleanup(payload))
+    receipt = cleanup_receipt(runtime, tx.snapshot)
+    require(receipt)
+    parent = directory(runtime)
+    try:
+        os.fsync(parent)
+    finally:
+        os.close(parent)
+    require(cleanup_receipt(runtime, tx.snapshot) == receipt)
+    return receipt
+
+
+def finish_cleanup(runtime, snapshot, receipt):
+    tx = json.loads(snapshot[2])
+    pending = deferred_path()
+    check_removal(pending, tx)
+    require(receipt and cleanup_receipt(runtime, snapshot) == receipt)
+    with ExitStack() as stack:
+        path = runtime / ".anykeys-cleanup"
+        parent = directory(runtime)
+        stack.callback(os.close, parent)
+        fd = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, fd)
+        item = Created(stack, parent, path, fd)
+        require(item.info.st_ino == receipt[0] and item.info.st_ctime_ns == receipt[1])
+        item.sha = fingerprint(receipt)[1]
+        item.retirement = ".anykeys-cleaned-" + tx["id"]
+        item.remove()
+        os.fsync(parent)
+        item.verify(item.retirement)
+        check_removal(pending, tx)
+        require(pending_token(pending_record(runtime / "anykeys-active.json")) == tx["active_token"])
+        require(cleanup_receipt(runtime, snapshot) is None)
+
+
+def release_images(runtime, tx):
+    with ExitStack() as stack:
+        retire_images(runtime, tx, stack)
+
+
+def retire_images(runtime, tx, stack):
+    folder = runtime / tx["id"]
+    journal = runtime / "anykeys-transaction.json"
+    if not os.path.lexists(folder) or "copies" not in tx:
+        require(not tx.private)
+        return
+    require(not folder.is_symlink() and folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o077)
+    parent = directory(folder)
+    stack.callback(os.close, parent)
+    items = []
+
+    def pin(path, identity, sha):
+        fd = os.open(path.name, os.O_PATH | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            item = Created(stack, parent, path, fd)
+        finally:
+            os.close(fd)
+        require(not item.is_dir and [item.info.st_dev, item.info.st_ino] == identity)
+        item.sha = sha
+        item.retirement = retirement_name(identity)
+        item.verify()
+        return item
+
+    info = os.fstat(parent)
+    if "directory" in tx:
+        require([info.st_dev, info.st_ino] == tx["directory"])
+    if tx.conflict:
+        raise JournalConflict("foreign journal retained")
+    if tx.private:
+        owner = pending_record(tx.private)
+        published = resume_publication(journal, tx)
+        require(published or tx["step"] == "prepared")
+        require(pending_record(tx.private) == owner)
+        receipt = None
+        if tx["step"] == "committed" and tx.get("cleanup_version"):
+            receipt = ensure_cleanup(runtime, tx)
+            owner = tx.owner
+        tx.check(journal)
+        private = pin(tx.private, [info.st_dev, owner[0]], hashlib.sha256(owner[2]).hexdigest())
+        # The staged hard link of an updated owner already uses retirement_name.
+        private.retirement += "-owner"
+        require(private.info.st_ctime_ns == owner[1])
+    for unit, image in tx["copies"].items():
+        target = folder / UNITS[unit].name
+        staged = folder / unit
+        if unit in tx.get("staged", {}) and os.path.lexists(staged):
+            require(owned_override(staged, target, tx["staged"][unit]))
+            require(not os.path.lexists(override_path(runtime, unit)))
+            items.append(pin(staged, tx["staged"][unit],
+                             hashlib.sha256(override_content(target).encode()).hexdigest()))
+        if not os.path.lexists(target):
+            continue
+        info = target.lstat()
+        require(not target.is_symlink() and target.is_file() and [info.st_dev, info.st_ino] == image)
+        require(digest(target) == tx["original"][unit]["sha"])
+        require(not os.path.lexists(override_path(runtime, unit)))
+        pid = tx.get("running", {}).get(unit)
+        if pid:
+            require(type(pid) is int and pid > 1)
+            try:
+                if (PROC / str(pid) / "exe").samefile(target):
+                    continue
+            except FileNotFoundError:
+                pass
+        items.append(pin(target, image, tx["original"][unit]["sha"]))
+    if tx.private:
+        items.append(private)
+
+    def check_release():
+        check_successor(runtime, tx)
+        tx.check(journal)
+        if tx.private:
+            if private.isolated:
+                require(not os.path.lexists(tx.private))
+                private.verify(private.isolated)
+            else:
+                require(pending_record(tx.private) == owner)
+        if tx.private and tx["step"] == "committed":
+            if receipt:
+                require(cleanup_receipt(runtime, tx.snapshot) == receipt)
+                require(pending_token(pending_record(deferred_path())) == tx["pending"])
+            if tx.guard:
+                tx.guard()
+            if "active_token" in tx:
+                active = pending_record(runtime / "anykeys-active.json")
+                if not active or pending_token(active) != tx["active_token"]:
+                    raise JournalConflict("committed active changed")
+
+    def check_retired():
+        for moved in items[:-1]:
+            require(not os.path.lexists(moved.path))
+            moved.verify(moved.isolated)
+        validate_files(runtime, tx)
+        confirmed_generation(journal, tx.snapshot)
+        check_release()
+
+    # Keep the owner until every unused resource has been isolated. Undo
+    # earlier moves on failure without replacing intervening occupants.
+    try:
+        for item in items:
+            if tx.private and item is private:
+                check_retired()
+            else:
+                check_release()
+            item.remove()
+        if tx.private:
+            check_retired()
+        else:
+            check_release()
+    except BaseException:
+        for item in reversed(items):
+            if item.isolated:
+                try:
+                    isolated = Created(stack, parent, item.path.with_name(item.isolated), item.fd)
+                    isolated.sha = item.sha
+                    capture_name(isolated, item.path.name)
+                    item.verify()
+                except (OSError, ValueError):
+                    pass
+        raise
+    # mkdir returns no descriptor. The recorded directory identifies where
+    # we staged files, but a replacement before open has the same evidence.
+    # Leave even empty directories to XDG_RUNTIME_DIR teardown.
+
+
+def thaw_original(tx, identity):
+    unit = tx["frozen"]
+    require(unit == "anykeys-tray.service")
+    state = system("show", unit, "-p", "FreezerState", "--value")
+    original = tx["original"][unit]
+    group = original["group"]
+    require(group.startswith("/") and ".." not in Path(group).parts)
+    directory = GROUPS / group[1:]
+
+    def check_original():
+        require(needs_freeze(unit, original))
+        require(service(unit, check_display=False, thaw=True) == {k: v for k, v in original.items() if k != "sha"})
+        require(digest(PROC / str(original["pid"]) / "exe") == original["sha"])
+
+    if state == "frozen":
+        # Undo only our own freeze even when logind can no longer confirm
+        # exclusivity. No display selection, start or restart is allowed here.
+        require("frozen 1" in (directory / "cgroup.events").read_text().splitlines())
+        check_original()
+        system("thaw", unit)
+        require(system("show", unit, "-p", "FreezerState", "--value") == "running")
+        check_original()
+    else:
+        require(state == "running")
+        # A restart already attempted may have replaced the old process.
+        if unit not in tx["attempts"]:
+            check_original()
+    try:
+        directory.stat()
+    except FileNotFoundError:
+        require(state == "running" and unit in tx["attempts"])
+        return
+    flags = (directory / "cgroup.events").read_text().splitlines()
+    require([line for line in flags if line.startswith("frozen ")] == ["frozen 0"])
+
+
+def active_record(runtime):
+    record = pending_record(runtime / "anykeys-active.json")
+    if record is None:
+        return None
+    data = json.loads(record[2])
+    require(isinstance(data, dict))
+    return data
+
+
+def rollback_publication(tx, value, expected):
+    def before(candidate):
+        if tx.private:
+            intent = check_owner(tx)
+            verify_freeze(intent, tx.snapshot)
+            verify_progress(intent, tx.snapshot)
+            require(intent["state"]["id"] == tx["id"])
+            intent.update(active_previous=fingerprint(expected), active=candidate)
+            store_owner(tx, intent)
+    return Publication(value, expected, before, lambda: tx.private and check_owner(tx))
+
+
+def verify_restored_process(live, source, sha, expected):
+    proc = PROC / str(live["pid"])
+    exe = proc / "exe"
+    image = exe.stat()
+    require(live["image"] == [image.st_dev, image.st_ino] and exe.samefile(source))
+    require(started(proc) == live["start"] and digest(exe) == sha)
+    entries = (proc / "environ").read_bytes().split(b"\0")
+    for key, value in expected.items():
+        prefix = os.fsencode(key) + b"="
+        actual = [item for item in entries if item.startswith(prefix)]
+        require(actual == ([] if value is None else [prefix + os.fsencode(value)]))
+    require(started(proc) == live["start"] and os.path.samestat(image, exe.stat()))
+
+
+def verify_completed(folder, tx):
+    # A checkpoint proves a past restore, not continued process identity.
+    for unit in tx.get("completed", []):
+        original = tx["original"][unit]
+        live = service(unit)
+        pid = tx.get("running", {}).get(unit)
+        if not original["pid"]:
+            require(not live["pid"] and pid is None)
+            continue
+        if pid is None:
+            require(live == {k: v for k, v in original.items() if k != "sha"})
+        else:
+            require(live["pid"] == pid)
+            source = folder / UNITS[unit].name
+            if unit in tx.get("copies", {}):
+                require(file_id(source) == tx["copies"][unit])
+            require(live["start"] == tx.get("running_starts", {}).get(unit))
+            verify_restored_process(live, source, original["sha"], tx["environment"])
+            continue
+        require(digest(PROC / str(live["pid"]) / "exe") == original["sha"])
+
+
+def restore_active(runtime, tx, same):
+    previous = tx.get("previous_active")
+    if previous is None or not same or previous.get("login") != tx["login"]:
+        return
+    if active_record(runtime) is not None:
+        return
+    snapshots = previous.get("snapshots", {}).copy()
+    if set(snapshots) != set(UNITS):
+        return
+    # Rollback can start an identical image from a private copy with a new PID.
+    for unit, saved in snapshots.items():
+        live = service(unit, check_display=False)
+        if live != saved:
+            pid = tx.get("running", {}).get(unit)
+            original = tx["original"].get(unit, {})
+            if not pid or live["pid"] != pid or saved != {k: v for k, v in original.items() if k != "sha"}:
+                return
+            exe = PROC / str(pid) / "exe"
+            require(exe.samefile(runtime / tx["id"] / UNITS[unit].name) and digest(exe) == original["sha"])
+            snapshots[unit] = live
+    restored = dict(previous, snapshots=snapshots, services={u: s["pid"] for u, s in snapshots.items()})
+    if active_record(runtime) is None:
+        publication = rollback_publication(tx, restored, None)
+        write(runtime / "anykeys-active.json", publication)
+        tx.active = publication.result
+
+
+def validate_prepared(runtime, tx):
+    # This is the first checkpoint. Later fields, even with empty values,
+    # cannot be evidence of an untouched transaction.
+    check_successor(runtime, tx)
+    fields = {"directory"}
+    if "predecessor" in tx:
+        fields.update(("predecessor", "handoff", "handoff_retry"))
+    require(set(tx) - fields == {
+        "format", "id", "login", "original", "copies", "staged", "moves",
+        "previous_active", "environment", "imported", "attempts", "step"})
+    require(tx["moves"] == [] and tx["attempts"] == [] and tx["imported"] is False)
+    require(all(isinstance(tx[k], dict) for k in ("original", "copies", "staged", "environment")))
+    require(set(tx["environment"]) <= set(KEYS) and set(tx["original"]) <= set(UNITS))
+    require(active_record(runtime) == tx["previous_active"])
+    require((tx["previous_active"] or {}).get("transaction") != tx["id"])
+    login = tx["login"]
+    require(not new_login(dict(login, version="1.1.3"), login))
+    folder = runtime / tx["id"]
+    present = os.path.lexists(folder)
+    if present:
+        info = folder.lstat()
+        require(folder.is_dir() and not folder.is_symlink() and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077)
+        if "directory" in tx:
+            require(tx["directory"] == [info.st_dev, info.st_ino])
+    else:
+        # Legacy preparation could delete the folder after publishing.
+        require("directory" not in tx)
+    expected = set()
+    for unit, state in tx["original"].items():
+        require(type(state["pid"]) is int and (state["pid"] == 0 or state["pid"] > 1))
+        require(not os.path.lexists(override_path(runtime, unit)))
+        if not state["pid"]:
+            continue
+        expected.add(unit)
+        for image in (tx["copies"][unit], tx["staged"][unit]):
+            require(isinstance(image, list) and len(image) == 2 and all(type(n) is int and n >= 0 for n in image))
+        require(len(state["sha"]) == 64 and len(bytes.fromhex(state["sha"])) == 32)
+        if present:
+            target = folder / UNITS[unit].name
+            image = recovery_resource(tx, target, tx["copies"][unit])
+            staged = recovery_resource(tx, folder / unit, tx["staged"][unit])
+            require(file_id(image) == tx["copies"][unit] and digest(image) == state["sha"])
+            require(owned_override(staged, target, tx["staged"][unit]))
+    require(set(tx["copies"]) == set(tx["staged"]) == expected)
+    if present:
+        names = {recovery_resource(tx, folder / name, identity).name
+                 for u in expected for name, identity in
+                 ((u, tx["staged"][u]), (UNITS[u].name, tx["copies"][u]))}
+        # A failed private checkpoint may have retired only its own stage
+        # and claim. Account for both by their verified intent, never by glob.
+        if tx.private:
+            _, opened = generation(tx.private)
+            require(not opened)
+            for entry in folder.glob(generation_prefix(tx.private) + "*"):
+                record = evidence(entry)
+                names.update((entry.name, evidence_anchor(record)))
+                if entry.name.endswith("-open"):
+                    header = json.loads(record[2])
+                    claim = folder / header["directory"]
+                    check_folder(claim, header)
+                    proof = RecordClaim.read(tx.private, claim)
+                    require(proof and fingerprint(proof.record) == header["marker"])
+                    proof.verify(claim, os.path.lexists(claim / "saved"))
+                    names.update((claim.name, proof.isolated.name))
+        actual = {p.name for p in folder.iterdir() if p != tx.private}
+        require(names <= actual)
+        orphans = set()
+        claims = []
+        for name in actual - names:
+            # Before an opening is linked, write can leave a partial stage,
+            # its random retirement name, or an unfinished intent/seal.
+            # Never adopt, replay or move these as recovery resources.
+            require(tx.private)
+            entry = folder / name
+            info = entry.lstat()
+            require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+            if stat.S_ISDIR(info.st_mode):
+                require(re.fullmatch(r"\.anykeys-retired-[0-9a-f]{32}", name))
+                require(all(re.fullmatch(r"candidate|intent(?:-[0-9]+-[0-9a-f]{64})?", child)
+                            for child in os.listdir(entry)))
+                claims.append(entry)
+            elif stat.S_ISREG(info.st_mode) and name == retirement_name(object_id(info)):
+                orphans.add(name)
+            else:
+                require(stat.S_ISREG(info.st_mode) and re.fullmatch(
+                    r"\.anykeys-(?:stage-[a-z0-9_]{8}|retired-(?:(?:e-)?[0-9a-f]{32}|seal-[0-9]+-[0-9a-f]{64}))", name))
+        # Older writers could retire a sealed stage on fsync failure before
+        # opening a generation. Only its intact, unmoved claim explains it.
+        for claim in claims:
+            if not orphans:
+                break
+            candidate = claim / "candidate"
+            if os.path.lexists(candidate) and retirement_name(file_id(candidate)) in orphans:
+                proof = RecordClaim.read(tx.private, claim)
+                require(proof and proof.previous == fingerprint(tx.owner))
+                proof.verify(claim, False)
+                orphans.discard(proof.isolated.name)
+        require(not orphans)
+
+
+def journal_snapshot(path):
+    try:
+        return pending_record(path)
+    except (OSError, ValueError) as error:
+        # A foreign link must not prevent use of private rollback resources.
+        if owner_record(path.parent):
+            return None
+        raise JournalConflict(path.name) from error
+
+
+def owner_record(runtime):
+    records = []
+    for folder in runtime.glob("????????-????-????-????-????????????"):
+        owner = folder / ".recovery"
+        if stat.S_ISDIR(folder.lstat().st_mode) and (os.path.lexists(owner) or record_claim(owner)):
+            records.append(owner)
+    if len(records) > 1:
+        raise JournalConflict("multiple recovery records")
+    return records[0] if records else None
+
+
+def needs_freeze(unit, original):
+    return unit == "anykeys-tray.service" and original["pid"] > 1 and original["sha"] == OLD["anykeys"]
+
+
+def validate_transaction(tx):
+    require(type(tx["format"]) is int and tx["format"] == 1)
+    validate_uuid(tx["id"])
+    if "directory" in tx:
+        validate_id(tx["directory"])
+    validate_login(tx["login"])
+    require(isinstance(tx["attempts"], list))
+    require(all(isinstance(unit, str) for unit in tx["attempts"]))
+    require(tx["step"] in ("prepared", "moving", "moved", "importing", "imported", "freezing", "thawed",
+                           "environment restored", "finalizing", "committed", "restored")
+            or any(tx["step"] == action + " " + unit for unit in UNITS
+                   for action in ("switching", "started", "restoring", "restored")))
+    if not tx.private and tx["step"] in ("restored", "committed"):
+        return  # Historical terminal records need no rollback resources.
+    require(set(tx["attempts"]) <= set(tx["original"]) <= set(UNITS))
+    planned = [unit for unit in UNITS if unit in tx["original"]]
+    attempts = tx["attempts"]
+    require(attempts == [unit for unit in planned if unit in attempts])
+    step = tx["step"]
+    if not tx.private and "directory" in tx:
+        raise JournalConflict("missing recovery owner")
+    if tx.private:
+        forward = step in ("imported", "freezing", "committed") or step.startswith(("switching ", "started "))
+        if forward:
+            require(tx["imported"] is True)
+        elif step in ("prepared", "moving", "moved", "environment restored"):
+            require(tx["imported"] is False)
+    rollback = step.startswith(("restoring ", "restored ")) or step in (
+        "environment restored", "thawed", "restored", "finalizing")
+    tray = "anykeys-tray.service"
+    frozen = tx.get("frozen")
+    if (not tx.private and frozen is None and tray in planned and tray not in attempts
+            and (step == "environment restored" or step.startswith(("restoring ", "restored ")))):
+        # No private candidate can authenticate a legacy short rollback.
+        original = tx["original"][tray]
+        require(not original["pid"] or ("sha" in original and not needs_freeze(tray, original)))
+    if step == "freezing":
+        require(frozen == tray and tray in planned and needs_freeze(tray, tx["original"][tray]))
+    elif step == "switching " + tray:
+        require(tray in planned)
+        original = tx["original"][tray]
+        # Legacy public journals can lack image hashes. At switching the
+        # tray is already covered by attempts even without a freeze marker.
+        if tx.private or "sha" in original or frozen is not None:
+            require(frozen == (tray if needs_freeze(tray, original) else None))
+    elif frozen is not None:
+        # A failed thaw can coexist with progress on the other service.
+        require(rollback and step not in ("thawed", "restored", "finalizing"))
+        require(frozen == tray and tray in planned and needs_freeze(tray, tx["original"][tray]))
+        require(tray not in tx.get("completed", []))
+    forward_prefix = None
+    if step.startswith(("switching ", "started ")):
+        forward_prefix = planned[:planned.index(step.split()[1]) + 1]
+    elif step == "freezing":
+        forward_prefix = planned[:planned.index("anykeys-tray.service")]
+    elif step == "committed":
+        forward_prefix = planned
+    elif step in ("prepared", "moving", "moved", "importing", "imported"):
+        forward_prefix = []
+    elif step in ("restored", "finalizing"):
+        require(not attempts)
+    elif step.startswith("restoring "):
+        require(step.split()[1] in attempts)
+    elif step.startswith("restored "):
+        require(step.split()[1] in planned and step.split()[1] not in attempts)
+    if forward_prefix is not None:
+        require(attempts == forward_prefix)
+    # Only a legacy public rollback with every planned attempt still
+    # outstanding proves its full boundary without a recorded prefix.
+    if not tx.private and rollback and "switch_prefix" not in tx and attempts == planned:
+        forward_prefix = planned
+    prefix = tx.get("switch_prefix", [] if tx.untouched else forward_prefix)
+    require(isinstance(prefix, list) and prefix == planned[:len(prefix)])
+    completed = tx.get("completed", [])
+    require(isinstance(completed, list) and all(unit in prefix for unit in completed))
+    require(len(set(completed)) == len(completed) and not set(completed).intersection(attempts))
+    require(set(attempts + completed) == set(prefix))
+    if step.startswith("restored "):
+        require(step.split()[1] in completed)
+    require(not completed or rollback)
+    require(set(tx["environment"]) <= set(KEYS))
+    require(all(v is None or isinstance(v, str) and "\0" not in v for v in tx["environment"].values()))
+    return forward_prefix
+
+
+def validate_resources(runtime, tx):
+    validate_transaction(tx)
+    folder = tx.private.parent
+    info = folder.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    require(tx["id"] == folder.name and tx["directory"] == [info.st_dev, info.st_ino])
+    require(owner_record(runtime) == tx.private)
+    if tx.generations is not None:
+        require(owner_generations(tx.private, tx.owner) == tx.generations)
+    check_owner(tx)
+    require(type(tx["imported"]) is bool and isinstance(tx["moves"], list))
+    require(set(tx["copies"]) == set(tx["staged"]) ==
+            {u for u, state in tx["original"].items() if state["pid"]})
+    validate_files(runtime, tx)
+
+
+def validate_files(runtime, tx):
+    folder = tx.private.parent
+    for unit, state in tx["original"].items():
+        require(type(state["pid"]) is int and (state["pid"] == 0 or state["pid"] > 1))
+        override = override_path(runtime, unit)
+        if not state["pid"]:
+            require(not os.path.lexists(override))
+            continue
+        source = folder / UNITS[unit].name
+        image = recovery_resource(tx, source, tx["copies"][unit])
+        staged = recovery_resource(tx, folder / unit, tx["staged"][unit])
+        validate_id(tx["copies"][unit])
+        validate_id(tx["staged"][unit])
+        require(file_id(image) == tx["copies"][unit] and digest(image) == state["sha"])
+        require(tx["staged"][unit] is not None and owned_override(staged, source, tx["staged"][unit]))
+        if os.path.lexists(override):
+            require(unit in tx["attempts"] and owned_override(override, source, tx["staged"][unit]))
+
+
+def confirmed_generation(path, snapshot):
+    # A previous snapshot is legal before link, but not after a completed
+    # publication. An open claim must first account for any displaced name.
+    last, opened = generation(path)
+    require(not opened)
+    if last:
+        require(last.outcome["public"] == pending_token(snapshot))
+    return last
+
+
+def owner_envelope(owner, device, snapshot):
+    saved = json.loads(owner[2])
+    if "owner_id" in saved or saved.get("progress_version") == 3:
+        validate_id(saved.get("owner_id"))
+        require(saved["owner_id"] == [device, owner[0]])
+    verify_freeze(saved, snapshot)
+    return saved, verify_progress(saved, snapshot)
+
+
+def journal_candidate(public):
+    pin = pending_record(public.claim / "candidate")
+    require(pin and fingerprint(pin) == public.header["candidate"])
+    state = json.loads(pin[2])
+    validate_uuid(state["id"])
+    return state, pin
+
+
+def check_legacy_origin(journal, public, folder):
+    # A missing last opening (possibly together with its result) leaves a
+    # contiguous but shorter chain. Its independent seal still contradicts
+    # fallback to a historical format. Never replay a seal as a generation.
+    number = public.header["number"] if public else 0
+    for name in os.listdir(journal.parent):
+        if not name.startswith(".anykeys-retired-seal-"):
+            continue
+        record = evidence(journal.with_name(name))
+        require(evidence_anchor(record) == name)
+        header = json.loads(record[2])
+        if header.get("name") != journal.name or header["number"] <= number:
+            continue
+        # A seal can precede a failed opening for another transaction.
+        # A result, however, requires an indexed opening.
+        require(header.get("operation") == "publish")
+        opening = Generation(journal, record, None)
+        check_folder(opening.claim, header)
+        state, _ = journal_candidate(opening)
+        require(state["id"] != folder.name)
+
+
+def owner_generations(path, owner):
+    """Authenticate the selected inode before interpreting its envelope."""
+    try:
+        folder = path.parent
+        validate_uuid(folder.name)
+        directory_id = object_id(folder.lstat())
+        journal = folder.parent / "anykeys-transaction.json"
+        private, opened = generation(path)
+        public, _ = generation(journal)
+        if private:
+            header = private.header
+            require(header["operation"] == "publish" and header["parent"] == directory_id)
+            if private.result:
+                # Isolation (and compensation after a failed isolation) can
+                # change ctime, but not the result's inode or contents.
+                token = private.outcome["public"]
+                require(not opened and token and token[::2] == fingerprint(owner))
+            else:
+                witness = RecordClaim.read(path, opened)
+                require(witness and witness.previous and witness.token == header["previous"]
+                        and witness.candidate == header["candidate"])
+                displaced = pending_record(witness.saved)
+                witness.verify(opened, displaced is not None)
+                if displaced:
+                    require(owner in (displaced, pending_record(opened / "candidate")))
+                else:
+                    require(pending_token(owner) == witness.token)
+            return private, public
+
+        # InitialOwner is created without a private generation. A modern
+        # public opening identifies it even before link, and even if the
+        # presented owner claims a later step or an earlier progress format.
+        if public and public.claim != legacy_claim(journal):
+            header = public.header
+            state, pin = journal_candidate(public)
+            if state["id"] == folder.name:
+                require(not opened and state["step"] == "prepared")
+                validate_id(state["directory"])
+                require(state["directory"] == directory_id)
+                saved = json.loads(owner[2])
+                require(saved["progress_version"] == 3 and saved["owner_id"] == [directory_id[0], owner[0]])
+                require("freeze_version" in saved and saved["untouched"] is False
+                        and saved["active_previous"] == saved["active"])
+                require(saved["candidate"] == header["candidate"] and journal_bytes(saved["state"]) == pin[2])
+                require(saved["previous"] == (header["previous"][::2] if header["previous"] else None))
+                return private, public
+        check_legacy_origin(journal, public, folder)
+        return private, public
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+        raise JournalConflict("inconsistent recovery origin") from error
+
+
+def load_owner(path, snapshot):
+    folder = path.parent
+    info = folder.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    last, claim = generation(path)
+    owner = pending_record(path)
+    witness = None
+    if claim:
+        witness = RecordClaim.read(path, claim)
+        require(witness is not None and witness.previous)
+        current = owner
+        owner = current or pending_record(witness.saved)
+    require(owner is not None)
+    generations = owner_generations(path, owner)
+    require(last == generations[0])
+    saved, published = owner_envelope(owner, info.st_dev, snapshot)
+    for key in ("active_previous", "active", "previous"):
+        if saved.get(key) is not None:
+            validate_fingerprint(saved[key])
+    if "untouched" in saved:
+        require(type(saved["untouched"]) is bool)
+    tx = Transaction(saved["state"])
+    require(tx["id"] == folder.name and tx["directory"] == [info.st_dev, info.st_ino])
+    validate_id(tx["directory"])
+    journal = folder.parent / "anykeys-transaction.json"
+    if witness:
+        result = witness.finish(current)
+        require(result and result[::2] == owner[::2])
+        owner = result
+        generations = owner_generations(path, owner)
+    tx.private = path
+    tx.owner = owner
+    tx.generations = generations
+    tx.snapshot = snapshot
+    if saved.get("untouched"):
+        require(tx["step"] == "restored" and not tx["attempts"] and not tx.get("completed"))
+        tx.untouched = True
+    runtime = folder.parent
+    if tx["step"] in ("restored", "committed") and not published and not saved.get("untouched"):
+        # An unpublished terminal intent may still need the original names.
+        for unit in tx["copies"]:
+            file_id(folder / UNITS[unit].name)
+            file_id(folder / unit)
+    validate_resources(runtime, tx)
+    if tx["step"] == "prepared":
+        # Reject foreign entries before resuming the public claim or asking
+        # the manager for an environment during login/package activation.
+        validate_prepared(runtime, tx)
+    tx.conflict = saved["conflict"]
+    if not tx.conflict:
+        try:
+            tx.snapshot = resume_claim(journal, snapshot, saved["previous"], saved["candidate"])
+        except (ValueError, OSError):
+            # A displaced foreign inode says nothing about our private copies.
+            # A linked commit remains final even if claim cleanup failed.
+            tx.conflict = True
+    if saved.get("untouched") and not published:
+        require(tx["step"] == "restored")
+        tx["step"] = "prepared"
+    if tx.conflict and tx["step"] == "prepared":
+        raise JournalConflict("prepared publication")
+    if tx["step"] in ("committed", "restored") and not published and not saved["conflict"]:
+        # This is only an intent. Finish the rollback before releasing copies.
+        if tx.conflict:
+            # Only an open displacement with an absent public name can
+            # still need rollback here. Never undo a replaced terminal link.
+            require(tx.snapshot is None and record_claim(journal))
+        if tx.get("cleanup_version"):
+            del tx["cleanup_version"]
+        if tx["step"] == "restored":
+            tx["step"] = "finalizing"
+        else:
+            tx["step"] = "started " + tx["attempts"][-1] if tx["attempts"] else "imported"
+    tx.generations = owner_generations(tx.private, tx.owner)
+    path = runtime / "anykeys-active.json"
+    try:
+        tx.active = resume_claim(path, pending_record(path), saved.get("active_previous"), saved["active"])
+    except (ValueError, OSError):
+        tx.active_conflict = tx.conflict = True
+    return tx
+
+
+def resume_claim(path, snapshot, previous, candidate):
+    # Rename and hard linking change ctime. Authenticate the displaced inode
+    # and its bytes against the private intent before touching either name.
+    claim = record_claim(path)
+    published = snapshot is not None and fingerprint(snapshot) == candidate
+    require(pending_record(path) == snapshot)
+    if claim:
+        info = claim.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                and not info.st_mode & 0o077)
+        witness = RecordClaim.read(path, claim)
+        if witness:
+            require(witness.previous == previous and witness.candidate == candidate)
+            return witness.finish(snapshot)
+        saved = claim / "saved"
+        if os.path.lexists(saved):
+            require(previous and fingerprint(pending_record(saved)) == previous)
+            if snapshot is None:
+                link_saved(saved, path, previous)
+                snapshot = pending_record(path)
+            require(published or fingerprint(snapshot) == previous)
+            require(pending_record(path) == snapshot and fingerprint(pending_record(saved)) == previous)
+            retire_claim(claim, previous, None, lambda _: require(pending_record(path) == snapshot), path=path)
+            if not published:
+                snapshot = pending_record(path)
+        else:
+            # An empty legacy directory carries no proof of ownership.
+            require(candidate is None and previous and fingerprint(snapshot) == previous)
+            retire_claim(claim, previous, check=lambda _: require(pending_record(path) == snapshot), unmoved=True, path=path)
+    require(pending_record(path) == snapshot)
+    require(published or fingerprint(snapshot) == previous or (candidate is None and snapshot is None))
+    if path.name == "anykeys-transaction.json":
+        confirmed_generation(path, snapshot)
+    return snapshot
+
+
+def resume_publication(journal, tx):
+    owner_generations(tx.private, tx.owner)
+    intent = check_owner(tx)
+    if intent.get("untouched") and tx["step"] == "prepared":
+        require(intent["state"] == dict(tx, step="restored"))
+    else:
+        require(intent["state"] == tx)
+    require(not intent["conflict"])
+    previous = intent["previous"]
+    verify_freeze(intent, tx.snapshot)
+    published = verify_progress(intent, tx.snapshot)
+    tx.check(journal)
+    tx.snapshot = resume_claim(journal, tx.snapshot, previous, intent["candidate"])
+    check_owner(tx)
+    confirmed_generation(journal, tx.snapshot)
+    return published or (tx["step"] == "prepared" and intent.get("untouched", False))
+
+
+def verify_public_only(folder):
+    # Old public-only journals can leave a folder behind. A private
+    # generation or retired owner under this id contradicts that format
+    # even when the public directory field has been stripped.
+    try:
+        parent = directory(folder)
+    except FileNotFoundError:
+        return
+    try:
+        info = os.fstat(parent)
+        require(not info.st_mode & 0o077)
+        private = folder / ".recovery"
+        names = set(os.listdir(parent))
+        require(private.name not in names and legacy_claim(private).name not in names)
+        prefix = generation_prefix(private)
+        require(not any(name.startswith(prefix) or
+                        (name.startswith(".anykeys-retired-") and name.endswith("-owner")) for name in names))
+        require(os.path.samestat(info, folder.lstat()))
+    finally:
+        os.close(parent)
+
+
+def public_transaction(snapshot, runtime):
+    try:
+        tx = Transaction(json.loads(snapshot[2]))
+        tx.snapshot = snapshot
+        validate_transaction(tx)
+        journal = runtime / "anykeys-transaction.json"
+        public = confirmed_generation(journal, snapshot)
+        folder = runtime / tx["id"]
+        if "directory" not in tx:
+            check_legacy_origin(journal, public, folder)
+            verify_public_only(folder)
+        else:
+            # Modern terminal records outlive their private name. Require
+            # the actual retired owner, not just the absence of .recovery.
+            info = folder.lstat()
+            require(stat.S_ISDIR(info.st_mode) and object_id(info) == tx["directory"]
+                    and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+            last, opened = generation(folder / ".recovery")
+            require(not opened)
+            if last:
+                token = last.outcome["public"]
+                require(token)
+                retired = folder / (retirement_name([info.st_dev, token[0]]) + "-owner")
+            else:
+                # Old owners have no generation. A resumed legacy claim can
+                # have acquired a public result during the first recovery.
+                require(not public or (public.claim == legacy_claim(journal)
+                                       and public.outcome["state"] == "published"))
+                retired, = folder.glob(".anykeys-retired-*-owner")
+            owner = pending_record(retired)
+            require(owner and retired.name == retirement_name([info.st_dev, owner[0]]) + "-owner")
+            require(owner_generations(folder / ".recovery", owner) == (last, public))
+            saved, published = owner_envelope(owner, info.st_dev, snapshot)
+            require(published and (last or saved.get("progress_version") != 3))
+        tx.check(journal)
+        return tx
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        raise JournalConflict("invalid public recovery state") from error
+
+
+def recover(runtime, identity, tx=None):
+    journal = runtime / "anykeys-transaction.json"
+    if tx is None:
+        owner = owner_record(runtime)
+        snapshot = journal_snapshot(journal)
+        cleanup_receipt(runtime, snapshot, private=bool(owner))
+        if owner:
+            tx = load_owner(owner, snapshot)
+        elif snapshot is None:
+            return
+        else:
+            tx = public_transaction(snapshot, runtime)
+    check_successor(runtime, tx)
+    if tx.get("cleanup_version") or os.path.lexists(runtime / ".anykeys-cleanup"):
+        cleanup_receipt(runtime, tx.snapshot, private=bool(tx.private))
+    if tx.private:
+        validate_resources(runtime, tx)
+        try:
+            tx.check(journal)
+        except JournalConflict:
+            tx.conflict = True
+        if tx.conflict and tx["step"] in ("restored", "committed"):
+            raise JournalConflict("foreign journal")
+    forward_prefix = validate_transaction(tx)
+    if tx["step"] == "prepared":
+        if tx.private and tx.conflict:
+            raise JournalConflict("prepared publication")
+        validate_prepared(runtime, tx)
+        if tx.private and not resume_publication(journal, tx):
+            # No public prepared and hence no migration or service changes.
+            release_images(runtime, tx)
+            return "untouched"
+        checkpoint(journal, tx, "restored")
+        release_images(runtime, tx)
+        return "untouched"
+    if tx["step"] in ("committed", "restored"):
+        if tx.private:
+            require(resume_publication(journal, tx))
+        release_images(runtime, tx)
+        return
+    folder = runtime / tx["id"]
+    require(not folder.is_symlink() and folder.stat().st_uid == os.getuid() and not folder.stat().st_mode & 0o077)
+    if "switch_prefix" not in tx:
+        # Persist the proven legacy boundary before recording any progress.
+        tx["switch_prefix"] = forward_prefix
+    errors = []
+    if tx.get("frozen"):
+        try:
+            thaw_original(tx, identity)
+            tx["frozen"] = None
+            progress(journal, tx, "thawed", errors)
+        except LoginChanged:
+            raise
+        except Exception as error:
+            errors.append(f"thaw: {error}")
+    same = confirm_login(identity) == tx["login"]
+    if same:
+        verify_completed(folder, tx)
+    # Metadata failures must not prevent service, environment or file rollback.
+    try:
+        path = runtime / "anykeys-active.json"
+        record = None if tx.active_conflict else pending_record(path)
+        active = json.loads(record[2]) if record else None
+        if record and not isinstance(active, dict):
+            tx.active_conflict = True
+            if tx.private:
+                tx.conflict = True
+            else:
+                errors.append("invalid active record")
+        elif active and (active.get("transaction") == tx["id"] or
+                       (tx["attempts"] and active == tx.get("previous_active"))):
+            if not tx.private or record == tx.active:
+                publish_record(path, rollback_publication(tx, {}, record), None)
+                tx.active = None
+    except (OSError, ValueError) as error:
+        errors.append(f"active record: {error}")
+    if tx["imported"] and same:
+        # Leave the journal retryable until both manager operations succeed.
+        env = tx["environment"]
+        present = [f"{k}={v}" for k, v in env.items() if v is not None]
+        missing = [k for k, v in env.items() if v is None]
+        if present:
+            confirm_login(identity)
+            system("set-environment", *present)
+        if missing:
+            confirm_login(identity)
+            system("unset-environment", *missing)
+        verify_manager_environment(env)
+        tx["imported"] = False
+        progress(journal, tx, "environment restored", errors)
+    for unit in reversed(tx["attempts"].copy()):
+        try:
+            source = folder / UNITS[unit].name
+            if tx.get("frozen") == unit:
+                continue
+            confirm_login(identity)
+            progress(journal, tx, "restoring " + unit, errors)
+            staged_id = tx.get("staged", {}).get(unit)
+            if same:
+                if unit in tx.get("copies", {}):
+                    require(file_id(source) == tx["copies"][unit])
+                confirm_login(identity)
+                verify_manager_environment(tx["environment"])
+                pid = restore(runtime, unit, tx["original"][unit], source, staged_id, identity, tx["environment"])
+                if pid:
+                    live = service(unit)
+                    require(live["pid"] == pid)
+                    verify_restored_process(live, source, tx["original"][unit]["sha"], tx["environment"])
+                    tx.setdefault("running_starts", {})[unit] = live["start"]
+                    tx.setdefault("running", {})[unit] = pid
+            else:
+                # A different login must never inherit an old ExecStart.
+                override = override_path(runtime, unit)
+                if staged_id is None:
+                    published = legacy_override(override, source)
+                else:
+                    published = staged_id if os.path.lexists(override) else None
+                if published is not None:
+                    retire_override(override, source, published, staged_id is None)
+                require(not os.path.lexists(override))
+                system("daemon-reload")
+            tx["attempts"].remove(unit)
+            tx.setdefault("completed", []).append(unit)
+            progress(journal, tx, "restored " + unit, errors)
+        except LoginChanged:
+            raise
+        except Exception as error:
+            errors.append(f"{unit}: {error}")
+    confirm_login(identity)
+    MIGRATION["undo"](tx["moves"], lambda: system("daemon-reload"))
+    if errors:
+        raise ValueError(errors)
+    require(not tx["attempts"] and tx.get("frozen") is None)
+    require(set(tx.get("completed", [])) == set(tx["switch_prefix"]))
+    if tx.private:
+        saved = check_owner(tx)
+        verify_freeze(saved, tx.snapshot)
+        verify_progress(saved, tx.snapshot)
+        require(saved["state"]["id"] == tx["id"] and saved["state"].get("frozen") is None)
+    confirm_login(identity)
+    if not tx.active_conflict:
+        if same:
+            verify_completed(folder, tx)
+        restore_active(runtime, tx, same)
+    confirm_login(identity)
+    if same:
+        verify_completed(folder, tx)
+    checkpoint(journal, tx, "restored")
+    release_images(runtime, tx)
+
+
+class SwitchBudgetExpired(ValueError):
+    """Preparation stopped before migration or service changes."""
+
+
+@contextmanager
+def create_file(cleanup, path):
+    cleanup.root.verify()
+
+    def opener(name, flags):
+        return os.open(path.name, flags | os.O_NOFOLLOW, 0o600, dir_fd=cleanup.folder)
+    with open(path, "xb", opener=opener) as stream:
+        item = Created(cleanup.handles, cleanup.folder, path, stream.fileno())
+        cleanup.callback(item.discard)
+        cleanup.files.append(item)
+        yield stream, item
+
+
+@contextmanager
+def preparation(journal, tx):
+    cleanup = ExitStack()
+    cleanup.files = []
+    before = tx.snapshot
+    with ExitStack() as cleanup.handles:
+        try:
+            yield cleanup
+        except BaseException as error:
+            try:
+                saved = pending_record(journal)
+                if (not record_claim(journal) and not (tx.private and record_claim(tx.private))
+                        and not tx.conflict and not tx.get("step") and fingerprint(saved) == fingerprint(before)):
+                    cleanup.close()
+            except (OSError, ValueError):
+                pass  # Unknown publication outcome. Preserve the original failure.
+            if isinstance(error, TimeoutError):
+                raise SwitchBudgetExpired("activation deadline during preparation") from error
+            raise
+
+
+@contextmanager
+def switch(runtime, identity, actions, plan, manager, keys, expected=..., *, pending=None, handoff=None):
+    if pending:
+        pending.check(deferred_path())
+    journal = runtime / "anykeys-transaction.json"
+    folder = runtime / (handoff[0]["successor"] if handoff else str(uuid.uuid4()))
+    tx = Transaction()
+    tx.snapshot = journal_snapshot(journal) if expected is ... else expected
+    tx.check(journal)
+    if owner_record(runtime):
+        raise JournalConflict("unfinished recovery")
+    with preparation(journal, tx) as cleanup:
+        tx.active = pending_record(runtime / "anykeys-active.json")
+        require(active_record(runtime) == (json.loads(tx.active[2]) if tx.active else None))
+        parent = directory(runtime)
+        cleanup.handles.callback(os.close, parent)
+        if handoff and os.path.lexists(folder):
+            # A crash can leave a reserved directory without an owner. Never
+            # adopt or remove that directory. Bind a fresh attempt to the
+            # same confirmed handoff before creating any new resources.
+            data, mark = handoff
+            folder = runtime / str(uuid.uuid4())
+
+            def confirm_retry():
+                confirm_login(identity)
+                tx.check(journal)
+                require(not owner_record(runtime))
+                pending.check(deferred_path())
+                require(handoff_record(runtime, data["source"]) == handoff)
+                require(data["journal"] == pending_token(tx.snapshot) and data["active"] == pending_token(tx.active))
+
+            retry = publish_evidence(runtime / (".anykeys-retry-" + folder.name),
+                                     dict(version=1, handoff=pending_token(mark),
+                                          reserved=data["successor"], attempt=folder.name),
+                                     parent, confirm_retry)
+            tx["handoff_retry"] = pending_token(retry)
+        os.mkdir(folder.name, mode=0o700, dir_fd=parent)
+        cleanup.folder = os.open(folder.name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        cleanup.handles.callback(os.close, cleanup.folder)
+        cleanup.root = Created(cleanup.handles, parent, folder, cleanup.folder)
+        # mkdir does not return a handle. The open pins the directory used
+        # for staging, but cannot prove who created it. Keep its name on
+        # preparation failure and retire only exclusively created files.
+        original, copies, staged = {}, {}, {}
+        for unit, state in actions.items():
+            original[unit] = state.copy()
+            require(not os.path.lexists(override_path(runtime, unit)))
+            if state["pid"]:
+                source = PROC / str(state["pid"]) / "exe"
+                target = folder / UNITS[unit].name
+                with source.open("rb") as src, create_file(cleanup, target) as (dst, item):
+                    info = os.fstat(dst.fileno())
+                    copies[unit] = [info.st_dev, info.st_ino]
+                    shutil.copyfileobj(src, dst)
+                    dst.flush()
+                    os.fchmod(dst.fileno(), 0o500)
+                    src.seek(0)
+                    sha = hashlib.file_digest(src, "sha256").hexdigest()
+                    item.sha = sha
+                    item.verify()
+                require(os.access(target, os.X_OK) and sha in (OLD[target.name], digest(UNITS[unit])))
+                original[unit]["sha"] = sha
+                staged[unit] = prepare_override(runtime, unit, target, cleanup)
+        cleanup.root.verify()
+        for item in cleanup.files:
+            item.verify()
+        info = cleanup.root.info
+        tx.update(format=1, directory=[info.st_dev, info.st_ino], id=folder.name, login=identity,
+                  original=original, copies=copies, staged=staged, moves=[],
+                  previous_active=json.loads(tx.active[2]) if tx.active else None,
+                  environment={k: manager.get(k) for k in keys}, imported=False, attempts=[])
+        if DEADLINE is not None and DEADLINE - time.monotonic() < 5:
+            raise SwitchBudgetExpired("insufficient activation budget")
+        if handoff:
+            data, mark = handoff
+            tx.update(predecessor=data["source"], handoff=pending_token(mark))
+            check_successor(runtime, tx)
+            require(data["journal"] == pending_token(tx.snapshot) and data["active"] == pending_token(tx.active))
+            confirm_login(identity)
+        tx.private = folder / ".recovery"
+        tx.preparing = cleanup
+        if pending:
+            pending.check(deferred_path())
+        checkpoint(journal, tx, "prepared")
+        cleanup.root.verify()
+        for item in cleanup.files:
+            item.verify()
+        tx.preparing = None
+        cleanup.pop_all()
+
+    def record(name, backup, image, done):
+        if not done:
+            tx["moves"].append([name, backup, image])
+        checkpoint(journal, tx, "moved" if done else "moving")
+
+    try:
+        tx["switch_prefix"] = []
+        # No side effect until the private rollback state is durable.
+        checkpoint(journal, tx, "moving")
+        confirm_login(identity)
+        if pending:
+            pending.check(deferred_path())
+        MIGRATION["apply"](plan, record, lambda: system("daemon-reload"))
+        require(processes()[1] == actions)
+        tx["imported"] = True
+        checkpoint(journal, tx, "importing")
+        confirm_login(identity)
+        system("import-environment", *keys)
+        checkpoint(journal, tx, "imported")
+        for unit, state in actions.items():
+            require(login_identity(identity["session"]) == identity)
+            require(service(unit) == state)
+            if needs_freeze(unit, original[unit]):
+                # Also protect 1.1.2, which does not participate in our lock.
+                require(system("show", unit, "-p", "FreezerState", "--value") == "running")
+                tx["frozen"] = unit
+                checkpoint(journal, tx, "freezing")
+                confirm_login(identity)
+                system("freeze", unit)
+                require(service(unit) == state)
+                require("frozen 1" in (GROUPS / state["group"][1:] / "cgroup.events").read_text().splitlines())
+            tx["switch_prefix"].append(unit)
+            tx["attempts"].append(unit)
+            checkpoint(journal, tx, "switching " + unit)
+            confirm_login(identity)
+            system("restart" if state["pid"] else "start", unit)
+            if tx.get("frozen"):
+                require(system("show", unit, "-p", "FreezerState", "--value") == "running")
+                tx["frozen"] = None
+            checkpoint(journal, tx, "started " + unit)
+        yield tx
+        checkpoint(journal, tx, "committed")
+    except BaseException as error:
+        if isinstance(error, JournalConflict):
+            tx.conflict = True
+        # A failed read or interrupted cleanup can hide a linked commit.
+        # Let recovery prove the claim before rollback or resource release.
+        if tx["step"] != "committed" and not tx.commit_uncertain:
+            tx.clear()
+            tx.update(tx.confirmed)
+            try:
+                bounded_recovery(runtime, identity, tx)
+            finally:
+                if tx.conflict:
+                    raise JournalConflict("rollback retained")
+        raise
+    release_images(runtime, tx)
+
+
+class RecoveryTimeout(BaseException):
+    """Do not swallow the overall recovery deadline in per-unit error handlers."""
+
+
+def bounded_recovery(runtime, identity, tx=None):
+    if DEADLINE is None:
+        return recover(runtime, identity, tx)
+
+    def stop(*_):
+        raise RecoveryTimeout()
+
+    signal.signal(signal.SIGALRM, stop)
+    signal.alarm(70)
+    try:
+        outcome = recover(runtime, identity, tx)
+    except RecoveryTimeout:
+        raise TimeoutError("recovery deadline") from None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, expired)
+    remaining = DEADLINE - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("activation deadline")
+    signal.setitimer(signal.ITIMER_REAL, remaining)
+    return outcome
+
+
+def expired(*_):
+    raise TimeoutError("activation deadline")
+
+
+def notification_owner(sid):
+    # Pin the unique connection so a name handover cannot redirect the message.
+    for row in run("/usr/bin/busctl", "--user", "--no-pager", "--no-legend", "list").splitlines():
+        fields = row.split()
+        if len(fields) < 5 or fields[0] != "org.freedesktop.Notifications":
+            continue
+        pid, owner = int(fields[1]), fields[4]
+        require(pid > 1 and owner.startswith(":") and sid.isalnum())
+        proc = Path(f"/proc/{pid}")
+        require(proc.stat().st_uid == os.getuid())
+        scopes = [part for part in (proc / "cgroup").read_text().strip().split("/")
+                  if part.startswith("session-") and part.endswith(".scope")]
+        if scopes:
+            require(scopes == [f"session-{sid}.scope"])
+        else:
+            require(f"XDG_SESSION_ID={sid}".encode() in (proc / "environ").read_bytes().split(b"\0"))
+        return owner
+    raise ValueError("no notification owner")
+
+
+def installed_images():
+    expected = {p.name: p for p in (*UNITS.values(), BIN / "Hyprland", LIB / "anykeys.so", LIB / "anykeys-paste.so")}
+    images = {}
+    for row in (LIB / "images").read_text().splitlines():
+        sha, filename = row.split()
+        path = Path("/") / filename
+        require(path.name not in images and path == expected[path.name] and digest(path) == sha)
+        images[path.name] = sha
+    require(images.keys() == expected.keys())
+    return images
+
+
+def pending_token(record):
+    return [*record[:2], hashlib.sha256(record[2]).hexdigest()] if record else None
+
+
+def pending_proof(claim, expected, create=False, source=None, root=None):
+    # Pin the displaced inode across the guard and across interrupted retries.
+    # The digest detects inconsistent edits, not coordinated rewrites by the user.
+    saved = source or claim / "saved"
+    names = [name for name in os.listdir(claim) if name.startswith("origin-")]
+    if not names and not create:
+        return None
+    require(expected is not None)
+    inode, sha = fingerprint(expected)
+    proof = claim / f"origin-{inode}-{sha}"
+    if not names:
+        with ExitStack() as stack:
+            root = claim_handle(stack, claim.with_name("pending.json"), claim, root)
+            link_saved(saved, proof, [inode, sha], root)
+    else:
+        require(names == [proof.name])
+    require(os.path.samestat(saved.lstat(), proof.lstat()))
+    require(fingerprint(pending_record(saved)) == [inode, sha])
+    return proof.name
+
+
+def retire_pending(path, claim, expected, guard, root):
+    proof = pending_proof(claim, expected, create=True, root=root)
+
+    def absent(_):
+        require(pending_record(path) is None)
+        if guard:
+            guard()
+
+    retire_claim(claim, fingerprint(expected), proof, absent, destination=getattr(guard, "destination", None), path=path, root=root)
+
+
+def retire_checked(claim, expected):
+    # Keep saved for crash recovery. Never unlink a name after checking it.
+    require(expected is not None)
+    with ExitStack() as stack:
+        item = claim_handle(stack, claim.with_name("pending.json"), claim)
+        parent, folder = item.parent, item.fd
+        saved = Path(f"/proc/self/fd/{folder}/saved")
+        fd = os.open("saved", os.O_PATH | os.O_NOFOLLOW, dir_fd=folder)
+        stack.callback(os.close, fd)
+
+        def verify(path):
+            item.verify()
+            require(os.path.samestat(os.fstat(fd), saved.lstat()))
+            require(os.path.samestat(os.fstat(fd), path.lstat()))
+            require(fingerprint(pending_record(path)) == fingerprint(expected))
+
+        verify(saved.with_name("checked"))
+        retired = ".anykeys-retired-" + uuid.uuid4().hex
+        checked = Created(stack, folder, claim / "checked", fd)
+        checked.sha = fingerprint(expected)[1]
+        capture_name(checked, retired, parent)
+        verify(Path(f"/proc/self/fd/{parent}") / retired)
+        require(not os.path.lexists(saved.with_name("checked")))
+
+
+class Pending(NamedTuple):
+    state: str
+    record: tuple | None
+    parent: tuple | None
+    generation: Generation | None
+    markers: tuple
+    transaction: str | None
+
+    def check(self, path):
+        try:
+            require(pending_result(path, self.record, self.transaction) == self)
+        except (ValueError, KeyError, TypeError, OSError) as error:
+            raise JournalConflict("pending changed") from error
+        return self.record
+
+
+def pending_result(path, snapshot, transaction=None):
+    """Keep the original bytes, device, inode, ctime and all confirmation pins."""
+    try:
+        info = path.parent.lstat()
+    except FileNotFoundError:
+        require(snapshot is None and not transaction)
+        return Pending("absent", None, None, None, (), None)
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid())
+    parent = tuple(object_id(info))
+    last, claim = generation(path)
+    entries = os.listdir(path.parent)
+    require(".pending-intent" not in entries and not any(n.startswith(".pending-conflict-") for n in entries))
+    names = sorted(n for n in entries if n == ".pending-proof" or n.startswith(".pending-confirmed-"))
+    markers = tuple((n, pending_record(path.with_name(n))) for n in names)
+    if claim:
+        require(transaction and snapshot and not names)
+        validate_uuid(transaction)
+        require(pending_record(claim / "saved") == snapshot and pending_proof(claim, snapshot))
+        require(not os.path.lexists(claim / "checked"))
+        if last and last.claim == claim:
+            require(last.header["operation"] == "remove" and last.header["previous"][::2] == fingerprint(snapshot))
+        markers = tuple((n, pending_record(claim / n)) for n in sorted(os.listdir(claim)))
+        state = "removing"
+    else:
+        pending_confirmation(path, snapshot)
+        state = "legacy" if snapshot else "absent"
+        if last:
+            outcome = last.outcome
+            require(outcome["public"] == pending_token(snapshot))
+            state = outcome["state"]
+            if last.header["operation"] == "publish":
+                require(len(markers) == 2 and all(fingerprint(r) == last.header["marker"] for _, r in markers))
+            else:
+                require(not markers)
+            transaction = outcome["transaction"]
+        elif markers:
+            state = "published"
+    require(pending_record(path) == snapshot and tuple(object_id(path.parent.lstat())) == parent)
+    return Pending(state, snapshot, parent, last, markers, transaction)
+
+
+def recover_pending(path, journal=None):
+    try:
+        return resume_pending(path, journal)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise JournalConflict("pending recovery") from error
+
+
+def resume_pending(path, journal):
+    # dispatch holds the activation lock. A crash between claim and publication
+    # must not turn a protected login into an apparently fresh login.
+    try:
+        entries = os.listdir(path.parent)
+    except FileNotFoundError:
+        return pending_result(path, None)
+    require(not any(name.startswith(".pending-conflict-") for name in entries))
+    marker = path.with_name(".pending-intent")
+    last, claim = generation(path)
+    if claim is None:
+        snapshot = pending_record(path)
+        if marker.name in entries:
+            require(not any(name.startswith(".pending-confirmed-") for name in entries))
+            witness = RecordClaim.read(path, legacy_claim(path), marker)
+            require(witness is not None)
+            witness.confirm_marker(snapshot)
+        return pending_result(path, snapshot)
+    saved = claim / "saved"
+    require(not claim.is_symlink() and claim.is_dir())
+    witness = RecordClaim.read(path, claim)
+    if witness:
+        snapshot = pending_record(path)
+        if marker.name not in entries:
+            # Interrupted before linking the marker. Only an untouched
+            # previous public name permits completion of this preparation.
+            require(pending_token(snapshot) == witness.token)
+            witness.verify(claim, False, False)
+            with ExitStack() as stack:
+                root = claim_handle(stack, path, claim)
+                link_saved(claim / "intent", marker, fingerprint(witness.record), root)
+            witness.refresh_intent(claim)
+        if any(name.startswith(".pending-confirmed-") for name in entries):
+            require(pending_token(snapshot) == witness.token)
+            witness.verify(claim, False)
+            pending_confirmation(path, snapshot, successor=True)
+        return pending_result(path, witness.finish(snapshot))
+    require(marker.name not in entries)
+    # Removal has no candidate. Pin its original fingerprint before touching
+    # checked or relinking saved. Never learn it again from a mutable name.
+    original = pending_record(saved)
+    if last and last.claim == claim:
+        require(last.header["operation"] == "remove")
+        source = original or pending_record(path)
+        require(fingerprint(source) == last.header["previous"][::2])
+        if not original and not pending_proof(claim, source, source=path):
+            require(pending_token(source) == last.header["previous"])
+    if original is None and any(n.startswith("origin-") for n in os.listdir(claim)):
+        # Interrupted after pinning the public record but before move_saved.
+        original = pending_record(path)
+        require(pending_proof(claim, original, source=path))
+        with ExitStack() as stack:
+            root = claim_handle(stack, path, claim)
+            link_saved(path, saved, fingerprint(original), root)
+    if original is not None:
+        expected = fingerprint(original)
+        proof = pending_proof(claim, original)
+        transaction = None
+        if journal is not None:
+            snapshot = pending_record(journal)
+            tx = json.loads(snapshot[2]) if snapshot else None
+            if tx and tx["step"] == "committed" and tx.get("pending"):
+                require(tx["pending"][::2] == expected)
+                transaction = tx["id"]
+        if not proof:
+            # Older claims may lack origin. Authenticate them against the
+            # commit, a surviving public link, or the retired publication pin.
+            pin = path.with_name(retirement_name([path.parent.stat().st_dev, original[0]]))
+            require(transaction or fingerprint(pending_record(path)) == expected
+                    or fingerprint(pending_record(pin)) == expected)
+            proof = pending_proof(claim, original, create=True)
+        if pending_record(claim / "checked") is not None:
+            retire_checked(claim, original)
+        require(pending_proof(claim, original) == proof)
+        if pending_record(path) is None:
+            with ExitStack() as stack:
+                root = claim_handle(stack, path, claim)
+                link_saved(saved, path, expected, root)
+        if saved.samefile(path):
+            restored = pending_record(saved)
+            require(fingerprint(restored) == expected and pending_record(path) == restored)
+            require(pending_proof(claim, original) == proof)
+            pending_confirmation(path, restored, successor=True, restored=True)
+            if transaction:
+                return pending_result(path, restored, transaction)
+            retire_claim(claim, expected, proof, lambda _: require(pending_record(path) == restored), path=path)
+            return pending_result(path, restored)
+        retire_claim(claim, expected, proof, conflict=True, path=path)
+        raise ValueError("conflicting pending records")
+    snapshot = pending_record(path)
+    require(snapshot is not None)
+    if any(name.startswith(".pending-confirmed-") for name in entries):
+        require(removal_name(claim.stat(), fingerprint(snapshot)) in os.listdir(claim))
+        pending_confirmation(path, snapshot, successor=True)
+    retire_claim(claim, fingerprint(snapshot), check=lambda _: require(pending_record(path) == snapshot), unmoved=True, path=path)
+    return pending_result(path, snapshot)
+
+
+def finish_recovered_pending(path, expected, journal, guard):
+    claim = record_claim(path)
+    require(claim)
+    saved, checked = claim / "saved", claim / "checked"
+    require(pending_record(path) == pending_record(saved) == expected)
+    with ExitStack() as stack:
+        root = claim_handle(stack, path, claim)
+        try:
+            move_saved(path, checked, None, expected, root)
+            retire_checked(claim, expected)
+            retire_pending(path, claim, expected, guard, root)
+        except BaseException:
+            try:
+                recover_pending(path, journal)
+            except (ValueError, OSError):
+                pass
+            raise
+    require(pending_record(path) is None)
+
+
+def change_pending(path, expected, staged=None, *, journal=None, guard=None, receipt=None):
+    require(pending_record(path) == expected)
+    require(not os.path.lexists(path.with_name(".pending-intent")))
+    require(not any(name.startswith(".pending-conflict-") for name in os.listdir(path.parent)))
+    pending_confirmation(path, expected)
+    if staged is not None:
+        require(isinstance(staged, Created))
+        return publish_record(path, Publication({}, expected), staged, pending=True, receipt=receipt)
+    require(expected is not None)
+    with ExitStack() as stack:
+        root = prepare_removal(path, expected, stack)
+        claim = root.path
+        root.verify()
+        pending_confirmation(path, expected, successor=True)
+        saved = claim / "saved"
+        try:
+            pending_proof(claim, expected, create=True, source=path, root=root)
+            move_saved(path, saved, None, None, root)
+            require(pending_proof(claim, expected))
+            retire_pending(path, claim, expected, guard, root)
+        except BaseException:
+            try:
+                recover_pending(path, journal)
+            except (ValueError, OSError):
+                pass
+            raise
+    require(pending_record(path) is None)
+
+
+def pending_record(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid())
+    require(info.st_dev == path.parent.stat().st_dev)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        def stable(current):
+            require(os.path.samestat(info, current) and info.st_ctime_ns == current.st_ctime_ns
+                    and info.st_size == current.st_size and stat.S_ISREG(current.st_mode))
+        stable(os.fstat(stream.fileno()))
+        payload = stream.read()
+        stable(os.fstat(stream.fileno()))
+        stable(path.lstat())
+        return info.st_ino, info.st_ctime_ns, payload
+
+
+def read_manager_environment():
+    block = json.loads(run("/usr/bin/busctl", "--user", "--json=short", "get-property",
+                           "org.freedesktop.systemd1", "/org/freedesktop/systemd1",
+                           "org.freedesktop.systemd1.Manager", "Environment"))
+    require(isinstance(block, dict) and block.get("type") == "as" and isinstance(block.get("data"), list))
+    manager = {}
+    for item in block["data"]:
+        require(isinstance(item, str) and "=" in item and "\0" not in item)
+        key, value = item.split("=", 1)
+        require(key and key not in manager)
+        manager[key] = value
+    return manager
+
+
+def verify_manager_environment(expected):
+    if expected:
+        manager = read_manager_environment()
+        require(all(manager.get(key) == value for key, value in expected.items()))
+
+
+def manager_environment(mode):
+    manager = read_manager_environment()
+    for key in (*KEYS, "XDG_STATE_HOME"):
+        if mode == "package" and key in manager:
+            os.environ[key] = manager[key]
+    return manager
+
+
+CUTOFF = Path("/run/anykeys.logind-cutoff")
+DEFERRED = Path("/run/anykeys.deferred-logins")
+UNSAVED = 19
+
+
+def deferred_by_logind(identity):
+    try:
+        cutoff = int(CUTOFF.read_text())
+        require(cutoff > 0)
+    except FileNotFoundError:
+        cutoff = 0
+    if identity["start"] <= cutoff:
+        return True
+    try:
+        saved = json.loads(DEFERRED.read_bytes())
+    except FileNotFoundError:
+        return False
+    require(str(uuid.UUID(saved["boot"])) == saved["boot"])
+    require(isinstance(saved["logins"], list) and saved["logins"])
+    matched = False
+    for uid, sid, start in saved["logins"]:
+        require(type(uid) is int and uid > 0 and isinstance(sid, str) and sid.isalnum()
+                and type(start) is int and start > 0)
+        if (uid, sid, start) == (identity["uid"], identity["session"], identity["start"]):
+            matched = True
+    return saved["boot"] == identity["boot"] and matched
+
+
+RETRY = 18
+
+
+class LoginRetry(Exception):
+    """Infrastructure is temporarily unavailable before switching."""
+
+
+def notify_deferred(sid, verified=None):
+    try:
+        dest = notification_owner(sid)
+        require(dest == notification_owner(sid))
+        if verified is not None:
+            verified.check(deferred_path())
+        run("/usr/bin/gdbus", "call", "--session", "--dest", dest,
+            "--object-path", "/org/freedesktop/Notifications", "--method",
+            "org.freedesktop.Notifications.Notify", "AnyKeys", "0", "", "AnyKeys", MESSAGE, "[]", "{}", "10000")
+    except JournalConflict:
+        raise
+    except (OSError, ValueError, sp.SubprocessError, AttributeError, IndexError):
+        pass
+
+
+def write_deferred(pending, record, previous):
+    # Transfer the live intent to the consumer. Even an out-of-space error
+    # between write and acknowledgment must leave a discoverable witness.
+    receipt = []
+    if isinstance(previous, Pending):
+        previous = previous.check(pending)
+    result = write(pending, record, expected=previous, receipt=receipt)
+    witness, = receipt
+    require(result and fingerprint(result) == witness.candidate)
+    try:
+        require(pending_record(pending) == result)
+    except (OSError, ValueError):
+        # Also latch an observed conflict if space permits. The original
+        # intent still authenticates the candidate without this extra name.
+        conflict = ".pending-conflict-%d-%s" % tuple(fingerprint(result))
+        try:
+            with ExitStack() as stack:
+                parent = directory(pending.parent)
+                stack.callback(os.close, parent)
+                require(object_id(os.fstat(parent)) == witness.intent["parent"])
+                os.mkdir(conflict, 0o700, dir_fd=parent)
+        except (OSError, ValueError):
+            pass
+        raise
+    witness.confirm_marker(result)
+    return pending_result(pending, result)
+
+
+def defer_ambiguous(identity, pending, verified):
+    previous = verified.check(pending)
+    record = dict(identity, version="1.1.3", reason=10,
+                  logins=json.loads(os.environ["ANYKEYS_DEFER_LOGINS"]))
+    pairs = deferred_pairs(record)
+    require(len({sid for sid, _ in pairs}) == len(record["logins"]))
+    if previous is not None:
+        old = json.loads(previous[2])
+        new_login(old, identity)  # Validate the previous record even for the same login.
+        if old.get("boot") == identity["boot"] and "start" in old:
+            known = deferred_pairs(old)
+            if pairs <= known:
+                verified.check(pending)
+                return 17
+            pairs |= known
+    record["logins"] = [list(pair) for pair in sorted(pairs)]
+    result = write_deferred(pending, record, verified)
+    result.check(pending)
+    notify_deferred(identity["session"], result)
+    return 10
+
+
+def activate(mode, sid, runtime, retry=None):
+    phase = 11
+    pending = deferred_path()
+    journal = runtime / "anykeys-transaction.json"
+    previous = identity = proc = transaction = prior = None
+    verified = recovered = None
+    replacing = committed = transferring = False
+
+    snapshot = None
+    package_login = None
+
+    active_path = runtime / "anykeys-active.json"
+
+    conflict_path = runtime / ".anykeys-cleanup-conflict"
+
+    receipt = None
+
+    def cleanup_guard():
+        if receipt:
+            require(cleanup_receipt(runtime, snapshot) == receipt)
+            require(pending_record(active_path) == active_snapshot)
+            return
+        try:
+            if pending_record(journal) == snapshot and pending_record(active_path) == active_snapshot:
+                return
+        except (OSError, ValueError):
+            pass
+        # The public journal can no longer prove that a switch already ran.
+        # Keep the identities in this runtime only, never across boots.
+        write(conflict_path, Publication(dict(login=identity, journal=pending_token(snapshot),
+                                              active=pending_token(active_snapshot)), None))
+        raise JournalConflict("cleanup")
+
+    def retry_status():
+        if verified is None:
+            return 12
+        if verified.check(pending) != previous or pending_record(journal) != snapshot:
+            return 12
+        if retry is not None:
+            retry[:] = [identity, verified, snapshot]
+        return RETRY
+
+    checking_modules = False
+
+    def verify_modules(ready=False, initial=False):
+        nonlocal checking_modules
+        # On the first read even the capture mode may be unknown.
+        checking_modules = initial or bool(lua)
+        result = modules(proc, images, cache, ready=ready)
+        require(initial or result == lua)
+        checking_modules = False
+        return result
+
+    def preflight(call, *args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except sp.CalledProcessError as error:
+            cmd = tuple(error.cmd)
+            if (mode != "login" or cmd[:2] != ("/usr/bin/systemctl", "--user")
+                    or cmd[2:3] not in (("daemon-reload",), ("show",))):
+                raise
+            print(f"AnyKeys login retry sid={sid}: systemctl {cmd[2]}", file=sys.stderr, flush=True)
+            raise LoginRetry(retry_status()) from error
+
+    def read_manager():
+        verified.check(pending)
+        if journal_snapshot(journal) != snapshot:
+            raise JournalConflict("changed before manager check")
+        try:
+            return manager_environment(mode)
+        except (OSError, sp.SubprocessError) as error:
+            if mode != "login":
+                raise
+            print(f"AnyKeys login retry sid={sid}: {error}", file=sys.stderr, flush=True)
+            raise LoginRetry(retry_status()) from error
+
+    try:
+        conflict = pending_record(conflict_path)
+        if conflict and mode != "timeout":
+            blocked = json.loads(conflict[2])
+            if (pending_token(journal_snapshot(journal)) != blocked["journal"]
+                    or pending_token(pending_record(active_path)) != blocked["active"]):
+                raise JournalConflict("unresolved cleanup")
+            publish_record(conflict_path, Publication({}, conflict), None)
+        initial = journal_snapshot(journal)
+        try:
+            receipt = cleanup_receipt(runtime, initial, private=bool(owner_record(runtime)))
+        except JournalConflict:
+            # Even with a disputed journal we may restore the pinned original
+            # to a free name. Do not advance or retire the removal claim.
+            try:
+                claim = record_claim(pending)
+                require(claim)
+                saved = pending_record(claim / "saved")
+                if saved and not os.path.lexists(pending) and not os.path.lexists(claim / "intent"):
+                    # The origin link alone does not bind this claim to the
+                    # transaction whose public journal is now disputed.
+                    original = pending_record(runtime / ".anykeys-cleanup")
+                    require(original)
+                    evidence = json.loads(original[2])
+                    require(type(evidence["version"]) is int and evidence["version"] == 1)
+                    validate_login(evidence["login"])
+                    require(evidence["owner_id"] == [runtime.stat().st_dev, original[0]]
+                            and all(type(n) is int for n in evidence["owner_id"]))
+                    token = evidence["pending"]
+                    validate_token(token[1:])
+                    require(type(token[0]) is int and token[0] == claim.stat().st_dev
+                            and token[1::2] == fingerprint(saved))
+                    require(pending_proof(claim, saved))
+                    require(pending_record(runtime / ".anykeys-cleanup") == original)
+                    link_saved(claim / "saved", pending, fingerprint(saved))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            raise
+        verified = recover_pending(pending, journal)
+        previous = verified.check(pending)
+        recovered = verified.transaction if verified.state == "removing" else None
+        if receipt:
+            state = json.loads(initial[2])
+            if previous is None:
+                check_removal(pending, state)
+            elif not recovered and pending_token(previous) != state["pending"]:
+                transfer, _ = handoff_record(runtime, state["id"])
+                require(transfer["pending"] == pending_token(previous))
+            require(cleanup_receipt(runtime, initial) == receipt)
+        if recovered:
+            if mode != "login":
+                return UNSAVED
+        snapshot = journal_snapshot(journal)
+        if mode == "login" and retry and retry[1:] != [verified, snapshot]:
+            return 12
+        if mode != "login" and sid and sid.isalnum():
+            # Only for recording a deferral. Never authorize operations with this snapshot.
+            boot = str(uuid.UUID((PROC / "sys/kernel/random/boot_id").read_text().strip()))
+            package_login = dict(session=sid, uid=os.getuid(), boot=boot)
+            if "ANYKEYS_LOGIN_START" in os.environ:
+                start = int(os.environ["ANYKEYS_LOGIN_START"])
+                require(start > 0)
+                package_login["start"] = start
+            else:
+                package_login["observed"] = time.monotonic_ns() // 1000
+        phase = 10 if mode == "ambiguous" else 12
+        identity = login_identity(sid, exclusive=mode not in ("ambiguous", "timeout"))
+        verified.check(pending)
+        validate_login(identity)
+        if receipt:
+            if mode != "login" or cleanup_receipt(runtime, initial) != receipt:
+                raise JournalConflict("cleanup login changed")
+            transferring = identity != state["login"]
+            if transferring and (identity["boot"] != state["login"]["boot"]
+                                 or identity["start"] <= state["login"]["start"]
+                                 or (previous and not new_login(json.loads(previous[2]), identity))):
+                raise JournalConflict("ineligible login")
+        if package_login and "start" in package_login and identity != package_login:
+            identity = None
+            raise ValueError("login changed")
+        if retry and ((sid and identity["session"] != sid)
+                      or (retry[0] is not None and retry[0] != identity)
+                      or pending_record(pending) != previous or pending_record(journal) != snapshot):
+            return 12
+        phase = 11
+        sid = identity["session"]
+        if mode == "ambiguous":
+            require(package_login == identity)
+            return defer_ambiguous(identity, pending, verified)
+        if deferred_by_logind(identity):
+            verified.check(pending)
+            return 0 if mode == "login" else 17
+        owner = owner_record(runtime)
+        if not owner and any(record_claim(p) for p in (journal, active_path)):
+            raise JournalConflict("interrupted publication")
+        if mode != "timeout" and (owner or os.path.lexists(journal)):
+            with (runtime / "anykeys-migration.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                phase = 16
+                current_record = journal_snapshot(journal)
+                if current_record != snapshot:
+                    raise JournalConflict("changed before recovery")
+                if owner:
+                    try:
+                        prior = load_owner(owner, current_record)
+                        # Recovery may have relinked the authenticated previous
+                        # journal. Pin that exact snapshot for read_manager.
+                        snapshot = prior.snapshot
+                    except Exception as error:
+                        raise JournalConflict("invalid recovery state") from error
+                else:
+                    prior = public_transaction(current_record, runtime)
+                if recovered:
+                    require(pending_record(journal) == snapshot and prior == json.loads(snapshot[2]))
+                    require(prior["step"] == "committed" and prior["id"] == recovered)
+                if receipt and previous is None and not transferring:
+                    require(not owner and mode == "login")
+                    committed = True
+                    active_snapshot = pending_record(active_path)
+                if (previous and prior["step"] == "committed" and prior["login"] == identity
+                        and (prior.get("pending") is not None or new_login(json.loads(previous[2]), identity))):
+                    # Only a verified removal claim explains a changed ctime.
+                    # A different token is not permission for another switch.
+                    if mode != "login" or (not recovered and prior.get("pending") != pending_token(previous)):
+                        raise JournalConflict("committed pending changed")
+                    # The private owner may already have been retired. Use the
+                    # snapshot committed by the original publisher, never a
+                    # new baseline learned during a cleanup retry.
+                    active_snapshot = pending_record(active_path)
+                    if not active_snapshot or prior.get("active_token") != pending_token(active_snapshot):
+                        raise JournalConflict("committed active changed")
+                    committed = True
+                interrupted = prior["step"] not in ("committed", "restored")
+                outcome = None
+                if interrupted:
+                    if mode == "login" and previous is not None:
+                        new_login(json.loads(previous[2]), identity)
+                    read_manager()
+                    try:
+                        outcome = bounded_recovery(runtime, identity, prior)
+                    except Exception as error:
+                        if prior.conflict:
+                            raise JournalConflict("incomplete rollback") from error
+                        raise
+                else:
+                    recover(runtime, identity, prior)
+                snapshot = prior.snapshot
+                if prior.get("cleanup_version") and prior["step"] == "committed":
+                    receipt = cleanup_receipt(runtime, snapshot)
+                    if receipt and prior["login"] != identity:
+                        if mode != "login" or (previous and not new_login(json.loads(previous[2]), identity)):
+                            raise JournalConflict("ineligible cleanup recovery")
+                        transferring = True
+                    if committed:
+                        require(receipt)
+                    elif not receipt and mode == "login" and not previous and prior["login"] == identity:
+                        # Re-entry just after the final rename still verifies
+                        # readiness without starting another transaction.
+                        check_removal(pending, prior)
+                        active_snapshot = pending_record(active_path)
+                        require(active_snapshot and pending_token(active_snapshot) == prior["active_token"])
+                        committed = True
+                if ("predecessor" in prior and prior["step"] == "committed" and not prior.get("pending")
+                        and mode == "login" and prior["login"] == identity and not previous):
+                    source, _ = handoff_record(runtime, prior["predecessor"])
+                    check_removal(pending, {"id": source["source"], "pending": source["original"]})
+                    active_snapshot = pending_record(active_path)
+                    require(active_snapshot and pending_token(active_snapshot) == prior["active_token"])
+                    committed = True
+                if interrupted and outcome != "untouched" and prior["login"] == identity:
+                    if mode == "login" and previous is not None:
+                        return 15
+                    phase = 15
+                    raise ValueError("interrupted activation restored")
+            phase = 11
+        verified.check(pending)
+        replacing = previous is not None and new_login(json.loads(previous[2]), identity)
+        if previous is not None and not replacing:
+            return 0 if mode == "login" else 17
+        if mode == "timeout":
+            raise TimeoutError()
+        if mode == "package":
+            require((runtime / "bus").is_socket())
+            run("/usr/bin/busctl", "--user", "list")
+        manager = read_manager()
+        phase = 12
+        proc = compositor(runtime, sid)
+        start = started(proc)
+        phase = 13
+        images = installed_images()
+        cache = runtime / f"anykeys-images-{proc.name}-{start}"
+        lua = verify_modules(initial=True)
+        phase = 14
+        channel = runtime / ("anykeys-" + proc.name + (".lua.sock" if lua else ".sock"))
+        token = pending_token(previous)
+        if recovered:
+            require(prior and prior["id"] == recovered and prior["step"] == "committed")
+            require(prior["pending"][::2] == token[::2])
+            require(transferring or prior["login"] == identity)
+        # A committed transaction may have been interrupted before pending cleanup.
+        if committed:
+            require(pending_record(active_path) == active_snapshot)
+            active = json.loads(active_snapshot[2])
+            ready, _ = preflight(processes, ready=True)
+            require(active and active["transaction"] == prior["id"] and active["login"] == identity)
+            require(active["version"] == "1.1.3" and active["snapshots"] == ready)
+            require(active["compositor"] == int(proc.name) and active["mode"] == ("lua" if lua else "native"))
+            require(channel_owned(channel, ready["anykeys.service"]["pid"]))
+            verify_modules(ready=True)
+            require(login_identity(sid) == identity and compositor(runtime, sid) == proc and started(proc) == start)
+            require(pending_record(active_path) == active_snapshot and verified.check(pending) == previous)
+            require(pending_record(journal) == snapshot)
+            cleanup_guard()
+            if receipt:
+                cleanup_guard.destination = removed_claim(pending, prior).name
+            verified.check(pending)
+            if recovered:
+                finish_recovered_pending(pending, previous, journal, cleanup_guard)
+            elif previous:
+                change_pending(pending, previous, journal=journal, guard=cleanup_guard)
+            if receipt:
+                finish_cleanup(runtime, snapshot, receipt)
+            return 0
+        plan = json.loads(run(str(LIB / "migrate-user"), "--plan"))
+        legacy = next((name for name in plan if Path(name).name == "anykeys.service"), "")
+        preflight(system, "daemon-reload")
+        states, actions = preflight(processes, legacy=legacy)
+        require(compositor(runtime, sid) == proc and started(proc) == start)
+        with (runtime / "anykeys-migration.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            require(login_identity(sid) == identity)
+            require(preflight(processes, legacy=legacy) == (states, actions))
+            keys = list(KEYS[:2]) + [k for k in KEYS[2:] if os.getenv(k, "").startswith("/")]
+            verified.check(pending)
+            if mode == "login" and pending_record(journal) != snapshot:
+                return 12
+            verify_modules()
+            phase = 15
+            verified.check(pending)
+            handoff = None
+            if transferring:
+                if DEADLINE is not None and DEADLINE - time.monotonic() < 5:
+                    raise SwitchBudgetExpired("insufficient activation budget")
+                verified, handoff = prepare_handoff(runtime, prior, receipt, verified, identity)
+                recovered = receipt = None
+            with switch(runtime, identity, actions, plan, manager, keys, snapshot, pending=verified, handoff=handoff) as tx:
+                def check_pending_input():
+                    # A different input aborts this switch. The rollback journal
+                    # itself is still usable and must restore our own changes.
+                    try:
+                        verified.check(pending)
+                    except JournalConflict as error:
+                        raise ValueError("deferred update changed") from error
+
+                transaction = tx["id"]
+                tx["pending"] = token
+                for _ in range(20):
+                    if channel.is_socket() and tray_owner():
+                        break
+                    time.sleep(.1)
+                ready, _ = processes(ready=True)
+                require(channel_owned(channel, ready["anykeys.service"]["pid"]))
+                verify_modules(ready=True)
+                require(login_identity(sid) == identity and compositor(runtime, sid) == proc and started(proc) == start)
+                check_pending_input()
+                tx.check(journal)
+                require(processes(ready=True)[0] == ready)
+
+                def validate_active():
+                    check_owner(tx)
+                    tx.check(journal)
+                    check_pending_input()
+
+                def active_intent(candidate):
+                    validate_active()
+                    save_owner(tx, tx.confirmed, fingerprint(tx.snapshot), candidate)
+
+                publication = Publication(dict(
+                    version="1.1.3", compositor=int(proc.name), session=sid, login=identity,
+                    transaction=tx["id"], mode="lua" if lua else "native", images=json.loads(cache.read_text()),
+                    services={unit: state["pid"] for unit, state in ready.items()}, snapshots=ready),
+                    tx.active, active_intent, validate_active)
+                try:
+                    write(active_path, publication)
+                finally:
+                    if publication.uncertain:
+                        tx.active_conflict = tx.conflict = True
+                    if publication.result:
+                        tx.active = publication.result
+                active_snapshot = tx.active
+                tx["active_token"] = pending_token(active_snapshot)
+
+                def guard():
+                    if pending_record(active_path) != active_snapshot:
+                        raise JournalConflict("active replaced")
+                    check_pending_input()
+
+                tx.guard = guard
+                tx.check(journal)
+                guard()
+            snapshot = tx.snapshot
+            if previous is not None:
+                receipt = cleanup_receipt(runtime, snapshot)
+                require(receipt)
+                cleanup_guard.destination = removed_claim(pending, tx).name
+            cleanup_guard()
+        committed = True
+        signal.alarm(0)
+        if previous is not None:
+            verified.check(pending)
+            change_pending(pending, previous, journal=journal, guard=cleanup_guard)
+            finish_cleanup(runtime, snapshot, receipt)
+        return 0
+    except JournalConflict:
+        signal.alarm(0)
+        return 16 if mode == "login" else UNSAVED
+    except LoginRetry as error:
+        return error.args[0]
+    except Exception as error:
+        # Keep the original deadline armed for individual command timeouts.
+        logind_failed = (isinstance(error, sp.CalledProcessError)
+                         and tuple(error.cmd[:2]) in (("/usr/bin/loginctl", "show-user"),
+                                                      ("/usr/bin/loginctl", "show-session")))
+        if mode == "login" and phase < 15 and not committed and (
+                isinstance(error, sp.TimeoutExpired) or logind_failed):
+            if identity is None and retry:
+                # Keep any identity confirmed before this logind failure.
+                return RETRY
+            return retry_status()
+        signal.alarm(0)
+        if mode == "login" and (isinstance(error, SwitchBudgetExpired)
+                                or (phase < 15 and isinstance(error, TimeoutError))):
+            # The alarm is disarmed. Leave another attempt to the next start.
+            if retry is not None:
+                retry.clear()
+            return RETRY
+        if mode == "login" and phase == 16 and isinstance(prior, dict) and prior.get("step") == "prepared":
+            # A failed recovery checkpoint must remain retryable in this login.
+            return 16
+        if retry and identity is None:
+            return 12
+        try:
+            if journal.exists() and json.loads(pending_record(journal)[2])["step"] not in ("committed", "restored"):
+                phase = 16
+        except (OSError, ValueError, KeyError, TypeError):
+            phase = 16
+        print(f"AnyKeys {phase}: {error}", file=sys.stderr)
+        if committed or recovered or receipt or transferring or verified is None:
+            return 15 if mode == "login" else UNSAVED
+        if mode == "login" and checking_modules and previous is not None and phase != 16:
+            return phase
+        if phase == 15 and journal.exists() and transaction is not None:
+            try:
+                saved = json.loads(pending_record(journal)[2])
+                if saved["step"] == "committed" and saved["id"] == transaction:
+                    return phase
+            except (OSError, ValueError, KeyError):
+                return 16
+        failure = phase if mode == "login" else UNSAVED
+        if mode == "ambiguous":
+            return UNSAVED
+        deferred_login = identity or package_login
+        if previous is not None and deferred_login is not None and "start" in deferred_login:
+            try:
+                replacing = new_login(json.loads(previous[2]), deferred_login)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                return failure
+        if replacing or mode != "login" or phase == 16 or (phase == 15 and journal.exists()):
+            try:
+                if verified.check(pending) != previous or (previous is not None and not replacing):
+                    return failure
+                if deferred_login is None:
+                    return failure
+                record = dict(deferred_login, version="1.1.3", reason=phase)
+                if proc is not None:
+                    record.update(compositor=int(proc.name))
+                result = write_deferred(pending, record, verified)
+                result.check(pending)
+            except (OSError, ValueError, TypeError):
+                return failure
+            if mode != "login" and identity is not None:
+                try:
+                    notify_deferred(sid, result)
+                except JournalConflict:
+                    return UNSAVED
+        return phase
+
+
+def dispatch(mode, sid, runtime):
+    retry = []
+    while True:
+        with (runtime / "anykeys-activation.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = activate(mode, sid, runtime, retry)
+        if result != RETRY or not retry or DEADLINE - time.monotonic() < 9:
+            return result
+        time.sleep(.5)
+        if retry[0] is not None:
+            sid = retry[0]["session"]
+
+
+if __name__ == "__main__":
+    require(os.getuid() != 0)
+    runtime = Path(os.environ["XDG_RUNTIME_DIR"])
+    require(runtime == Path(f"/run/user/{os.getuid()}") and runtime.stat().st_uid == os.getuid())
+    os.umask(0o077)
+    signal.signal(signal.SIGALRM, expired)
+    DEADLINE = time.monotonic() + 17
+    signal.alarm(17)
+    try:
+        sys.exit(dispatch(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else os.getenv("XDG_SESSION_ID"), runtime))
+    except TimeoutError:
+        sys.exit(11 if sys.argv[1] == "login" else UNSAVED)

@@ -2,6 +2,7 @@
 """Retire known launchers in the current user's session. Never edit config."""
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import stat
@@ -81,30 +82,98 @@ Terminal=false
     return text in (old, installed, installed.replace("Icon=anykeys\n", ""))
 
 
-def migrate():
+def candidates():
     bindir = Path.home() / ".local/bin"
     config = xdg("XDG_CONFIG_HOME", ".config")
     data = xdg("XDG_DATA_HOME", ".local/share")
-    unit = config / "systemd/user/anykeys.service"
-    for path in (bindir / "anykeys", bindir / "anykeys-hyprland",
-                 data / "applications/anykeys.desktop",
-                 config / "autostart/anykeys-autostart.desktop",
-                 config / "autostart/anykeys.desktop", unit):
+    return (bindir / "anykeys", bindir / "anykeys-hyprland",
+            data / "applications/anykeys.desktop",
+            config / "autostart/anykeys-autostart.desktop",
+            config / "autostart/anykeys.desktop", config / "systemd/user/anykeys.service")
+
+
+def identity(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("unexpected file type")
+    with path.open("rb") as stream:
+        if not os.path.samestat(info, os.fstat(stream.fileno())):
+            raise ValueError("file changed")
+        return [info.st_dev, info.st_ino, hashlib.file_digest(stream, "sha256").hexdigest()]
+
+
+def plan():
+    result = {}
+    for path in candidates():
         try:
             info = path.lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(info.st_mode) or not legacy(path, bindir):
-            print(f"AnyKeys: оставлен неизвестный файл {path}", file=sys.stderr)
+        if not stat.S_ISREG(info.st_mode):
             continue
-        backup = Path(tempfile.mkdtemp(prefix=".anykeys-backup-", dir=path.parent))
-        path.rename(backup / path.name)
-        print(f"AnyKeys: {path} → {backup}", file=sys.stderr)
-        if path == unit:
-            subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"], check=True)
+        before = identity(path)
+        if legacy(path, Path.home() / ".local/bin") and identity(path) == before:
+            result[str(path)] = before
+    return result
+
+
+def apply(expected, record, reload):
+    if expected != plan():
+        raise ValueError("migration plan changed")
+    for name, image in expected.items():
+        path = Path(name)
+        backup = Path(tempfile.mkdtemp(prefix=".anykeys-backup-", dir=path.parent)) / path.name
+        record(name, str(backup), image, False)
+        if identity(path) != image:
+            raise ValueError("migration candidate changed")
+        path.rename(backup)
+        record(name, str(backup), image, True)
+        if path.name == "anykeys.service":
+            reload()
+
+
+def undo(moves, reload):
+    for name, destination, image in reversed(moves):
+        path, backup = Path(name), Path(destination)
+        if (path not in candidates() or backup.name != path.name or backup.parent.parent != path.parent
+                or not backup.parent.name.startswith(".anykeys-backup-") or backup.parent.is_symlink()):
+            raise ValueError("invalid backup")
+        if os.path.lexists(backup):
+            if identity(backup) != image:
+                raise ValueError("backup changed")
+            if not os.path.lexists(path):
+                os.link(backup, path, follow_symlinks=False)
+            if identity(path) != image:
+                raise ValueError("migration conflict")
+            backup.unlink()
+        elif identity(path) != image:
+            raise ValueError("missing backup")
+        if path.name == "anykeys.service":
+            reload()
+
+
+def migrate(plan_only=False):
+    expected = plan()
+    if plan_only:
+        print(json.dumps(expected))
+        return
+    moves = []
+
+    def record(name, backup, image, done):
+        if not done:
+            moves.append([name, backup, image])
+
+    def reload():
+        subprocess.run(["/usr/bin/systemctl", "--user", "daemon-reload"], check=True, timeout=3)
+
+    try:
+        apply(expected, record, reload)
+    except BaseException:
+        undo(moves, reload)
+        raise
 
 
 if __name__ == "__main__":
     with (Path(os.environ["XDG_RUNTIME_DIR"]) / "anykeys-migration.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        migrate()
+        migrate("--plan" in sys.argv)

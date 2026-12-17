@@ -22,7 +22,27 @@ type Callback = extern "C" fn(Object, Object);
 type Quit = unsafe extern "C" fn();
 
 extern "C" fn settings(_: Object, _: Object) {
-    let child = std::env::current_exe().and_then(|exe| Command::new(exe).arg("--settings").spawn());
+    // Serialize the fork with the package activation cgroup snapshot.
+    let _guard = if std::path::Path::new("/usr/lib/anykeys/session").is_file() {
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+            return;
+        };
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::path::PathBuf::from(runtime).join("anykeys-activation.lock"));
+        match lock.and_then(|file| file.try_lock_shared().map(|()| file).map_err(Into::into)) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                eprintln!("Не удалось открыть настройки AnyKeys: {err}");
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    // Keep the running image executable even after a package replacement.
+    let child = Command::new("/proc/self/exe").arg("--settings").spawn();
     match child {
         Ok(mut child) => {
             if let Err(err) = std::thread::Builder::new().spawn(move || {

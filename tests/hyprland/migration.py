@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     XDG_DATA_HOME=str(data), XDG_RUNTIME_DIR=tmp), patch("subprocess.run") as run:
         for _ in range(2):
             runpy.run_path(str(script), run_name="__main__")
-        run.assert_called_once_with(["/usr/bin/systemctl", "--user", "daemon-reload"], check=True)
+        run.assert_called_once_with(["/usr/bin/systemctl", "--user", "daemon-reload"], check=True, timeout=3)
     for path, text in files.items():
         assert not path.exists()
         backup, = path.parent.glob(".anykeys-backup-*/" + path.name)

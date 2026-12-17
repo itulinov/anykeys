@@ -25,6 +25,7 @@ use std::{
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exe = env::current_exe()?;
     match env::args().nth(1).as_deref() {
+        Some("--lua-expected") => return Ok(lua::expected()?),
         Some("--lua-sync") => return Ok(lua::sync()?),
         Some("--binding") => {
             let cmd = format!(
@@ -55,6 +56,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if env::var(key)?.is_empty() {
                     return Err(format!("Missing {key}").into());
                 }
+            }
+            if exe == Path::new("/usr/bin/anykeys-hyprland")
+                && Path::new("/usr/lib/anykeys/session").is_file()
+            {
+                use std::os::unix::process::CommandExt;
+                return Err(Command::new("/usr/bin/timeout")
+                    .args(["-k", "1", "100", "/usr/lib/anykeys/session", "login"])
+                    .exec()
+                    .into());
             }
             let migrate = Path::new("/usr/lib/anykeys/migrate-user");
             if migrate.is_file() && !Command::new(migrate).status()?.success() {
@@ -136,6 +146,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     if lua::selected()? {
+        let list = Command::new("hyprctl")
+            .args(["-j", "plugin", "list"])
+            .output()?;
+        if !list.status.success()
+            || serde_json::from_slice::<Vec<serde_json::Value>>(&list.stdout)?
+                .iter()
+                .any(|plugin| plugin["name"] == "anykeys")
+        {
+            return Err("Cannot confirm exclusive Lua capture".into());
+        }
         // Advertise liveness separately so native paste tickets never reach Lua.
         let status = path.with_extension("lua.sock");
         if status.exists() {
@@ -185,7 +205,13 @@ fn ensure_plugin(
             return Err(io::Error::other("hyprctl plugin list failed"));
         }
         let plugins: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout)?;
-        if plugins.iter().any(|p| p["name"] == "anykeys") {
+        let mut loaded = plugins.iter().filter(|p| p["name"] == "anykeys");
+        if let Some(plugin) = loaded.next() {
+            if loaded.next().is_some()
+                || !matches!(plugin["version"].as_str(), Some("1.1.2" | "1.1.3"))
+            {
+                return Err(io::Error::other("Incompatible AnyKeys capture plugin"));
+            }
             return Ok(());
         }
         if attempt == 0 {
@@ -415,7 +441,7 @@ fn plugin_loaded_once_across_restarts() {
         ensure_plugin(Path::new("/test/anykeys.so"), |args| {
             let response = match args {
                 ["-j", "plugin", "list"] if loads == 0 => r#"[{"name":"other"}]"#,
-                ["-j", "plugin", "list"] => r#"[{"name":"anykeys"}]"#,
+                ["-j", "plugin", "list"] => r#"[{"name":"anykeys","version":"1.1.3"}]"#,
                 ["plugin", "load", "/test/anykeys.so"] => {
                     loads += 1;
                     "ok"
@@ -431,4 +457,18 @@ fn plugin_loaded_once_across_restarts() {
         .unwrap();
     }
     assert_eq!(loads, 1);
+    for plugins in [
+        r#"[{"name":"anykeys","version":"1.0"}]"#,
+        r#"[{"name":"anykeys","version":"1.1.2"},{"name":"anykeys","version":"1.1.3"}]"#,
+    ] {
+        assert!(ensure_plugin(Path::new("/test/anykeys.so"), |args| {
+            assert_eq!(args, ["-j", "plugin", "list"]);
+            Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: plugins.into(),
+                stderr: vec![],
+            })
+        })
+        .is_err());
+    }
 }

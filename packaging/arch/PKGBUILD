@@ -1,5 +1,6 @@
 pkgname=anykeys
-pkgver=1.1.2
+install=anykeys.install
+pkgver=1.1.3
 pkgrel=1
 pkgdesc='Text snippets and keyboard sequences for Hyprland with a settings editor'
 arch=('x86_64')
@@ -9,7 +10,7 @@ makedepends=('rust' 'pkgconf' 'gcc' 'imagemagick')
 optdepends=('at-spi2-core: read selected text from accessible applications'
             'python-pip: install Playwright and its Firefox browser in the user environment'
             'kitty: capture terminal selections')
-options=('!debug' '!lto')
+options=('!strip' '!debug' '!lto')
 
 build() {
     cd "$startdir"
@@ -30,6 +31,9 @@ package() {
     cd "$startdir"
     local release="$srcdir/target/release"
     install -Dm755 -t "$pkgdir/usr/bin" "$release"/{anykeys,anykeys-hyprland}
+    # The running 1.1.2 tray execs the literal readlink(/proc/self/exe)
+    # result after pacman unlinks its binary. Keep its menu usable until logout.
+    ln -s anykeys "$pkgdir/usr/bin/anykeys (deleted)"
     install -Dm755 "$release/anykeys-paste.so" "$pkgdir/usr/lib/anykeys/anykeys-paste.so"
     install -Dm755 "$release/anykeys.so" "$pkgdir/usr/lib/anykeys/anykeys.so"
     install -Dm644 crates/anykeys-hyprland/capture.lua "$pkgdir/usr/share/anykeys/capture.lua"
@@ -37,6 +41,11 @@ package() {
     install -Dm644 -t "$pkgdir/usr/share/applications" packaging/arch/anykeys.desktop
     install -Dm644 -t "$pkgdir/usr/lib/systemd/user" packaging/arch/*.service
     install -Dm755 packaging/arch/migrate-user "$pkgdir/usr/lib/anykeys/migrate-user"
+    install -Dm755 -t "$pkgdir/usr/lib/anykeys" packaging/arch/{activate,session}
+    install -Dm644 -t "$pkgdir/usr/share/libalpm/hooks" packaging/arch/99-anykeys.hook
+    strip --strip-unneeded "$pkgdir"/usr/lib/anykeys/*.so
+    (cd "$pkgdir" && sha256sum usr/bin/anykeys{,-hyprland} usr/lib/anykeys/*.so) > "$pkgdir/usr/lib/anykeys/images"
+    sha256sum /usr/bin/Hyprland >> "$pkgdir/usr/lib/anykeys/images"
     install -Dm644 packaging/arch/anykeys-autostart.desktop "$pkgdir/etc/xdg/autostart/anykeys-autostart.desktop"
     local wants="$pkgdir/usr/lib/systemd/user/graphical-session.target.wants"
     install -d "$wants"

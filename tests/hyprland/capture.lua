@@ -34,7 +34,9 @@ function api.define_submap(name, fn)
     fn()
     map = "reset"
 end
+local marker
 function api.bind(key, fn, opts)
+    if opts and opts.description then marker = opts.description end
     local owner, id = maps[map], key .. (opts and opts.release and "-" or "+")
     owner[id] = fn
     return { unbind = function() owner[id] = nil end }
@@ -119,3 +121,17 @@ for _, keys in pairs(maps) do assert(next(keys) == nil) end
 leader()
 idle(2)
 print("Модель Lua пройдена")
+
+-- Проверяем поставляемую карту отдельно от модели интеграции.
+local capture = dofile("crates/anykeys-hyprland/capture.lua")
+function api.get_loaded_plugins() return {} end
+local disable = capture(api, 67, 2000, "test", {[0]={38,39}, [1]={38,38}})
+assert(marker == "AnyKeys Lua 1.1 test")
+for _, code in ipairs({9, 38, 39, 67}) do
+    for _, suffix in ipairs({"+", "-"}) do
+        assert(maps["anykeys-lua"]["code:" .. code .. suffix])
+    end
+end
+disable()
+assert(next(maps["anykeys-lua"]) == nil)
+assert(maps.reset["CTRL + ALT + SHIFT + F12+"])
